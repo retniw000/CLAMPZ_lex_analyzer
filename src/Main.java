@@ -4,6 +4,7 @@ import lexer.Lexer;
 import lexer.SymbolTable;
 import lexer.Token;
 import parser.Parser;
+import semantic.SemanticAnalyzer;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -72,6 +73,36 @@ public class Main {
             System.out.println("Total parsed statements: " + statements.size());
             System.out.println("===========================");
 
+            // Stage 3: Semantic Analysis
+            System.out.println("\n=== CLAMPZ SEMANTIC ANALYZER ===");
+            if (hasFlag(args, "--rules")) {
+                System.out.println("Semantic rules (one per syntactic rule):");
+                for (SemanticAnalyzer.Rule rule : SemanticAnalyzer.RULES) {
+                    System.out.printf("  %-4s %-58s %s%n", rule.id(), rule.syntax(), rule.rule());
+                }
+                System.out.println();
+            }
+            SemanticAnalyzer analyzer = new SemanticAnalyzer();
+            analyzer.analyze(statements);
+            printErrors(analyzer.getErrors(), source);
+            printWarnings(analyzer.getWarnings(), source);
+
+            System.out.println("\n--- Symbol Table ---");
+            System.out.print(analyzer.getTable().formatTable());
+            System.out.println("\n--- Changes in Symbol Table Values ---");
+            System.out.print(analyzer.getTable().formatChanges());
+
+            int semanticErrors = analyzer.getErrors().size();
+            int warningCount = analyzer.getWarnings().size();
+            if (semanticErrors > 0) {
+                System.err.println("\nSemantic analysis failed: " + count(semanticErrors, "error") + ", "
+                    + count(warningCount, "warning") + ".");
+                System.out.println("================================");
+                return;
+            }
+            System.out.println("\nSemantic analysis successful! (0 errors, " + count(warningCount, "warning") + ")");
+            System.out.println("================================");
+
             // Optional: run the program
             if (hasFlag(args, "--run")) {
                 System.out.println("\n=== CLAMPZ OUTPUT ===");
@@ -91,6 +122,17 @@ public class Main {
             String snippet = error.snippet(source);
             if (!snippet.isEmpty()) {
                 System.err.println(snippet);
+            }
+        }
+    }
+
+    // Warnings go to standard output: they do not stop the program
+    static void printWarnings(List<ClampzError> warnings, String source) {
+        for (ClampzError warning : warnings) {
+            System.out.println(warning.getMessage());
+            String snippet = warning.snippet(source);
+            if (!snippet.isEmpty()) {
+                System.out.println(snippet);
             }
         }
     }

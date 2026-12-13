@@ -1,0 +1,33 @@
+int score = 0;
+float bonusRate = 1.5;
+int health limit (0, 100) = 80;
+
+class Enemy {
+    int hp limit (0, 100) = 100;
+    func void takeDamage(int dmg) { hp = hp - dmg; }
+}
+
+func int square(int n) { return n * n; }
+
+int main() {
+    health = health + 50;
+    score = square(4) + 2;
+    int a = 3;
+    int b = 7;
+    swap(a, b);
+    create(Enemy, boss);
+    snapshot(boss, "start");
+    boss.hp = 20;
+    boss.takeDamage(5);
+    undo(boss);
+    for (int i = 0; i < 3; i++) {
+        score = score + i;
+    }
+    on (score > 10) {
+        health = 1;
+    }
+    float total = score * bonusRate;
+    print(total + a + b + health);
+    print(boss.hp);
+    return 0;
+}

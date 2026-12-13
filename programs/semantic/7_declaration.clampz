@@ -1,0 +1,13 @@
+int total = 0;
+int main() {
+    int a = "hello";
+    bool flag = 3 + 4;
+    int b = missing + 1;
+    int total = 5;
+    int c = 1;
+    int c = 2;
+    float unused = 2.5;
+    string label limit (0, 10) = "x";
+    int hp limit (10, 0) = 5;
+    print(total + c);
+}

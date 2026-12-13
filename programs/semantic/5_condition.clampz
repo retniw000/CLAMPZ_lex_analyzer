@@ -1,0 +1,11 @@
+int main() {
+    int x = 5;
+    on (x) {
+        print("int condition");
+    }
+    on (y > 2) {
+        print("undeclared");
+    } on ("yes") {
+        print("string condition");
+    }
+}
