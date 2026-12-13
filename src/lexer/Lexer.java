@@ -405,13 +405,6 @@ public class Lexer {
         return errors;
     }
 
-    // The tokens the parser reads: comments, noise words and invalid tokens are left out
-    public static List<Token> forParser(List<Token> tokens) {
-        return tokens.stream()
-            .filter(token -> !token.type.isIgnoredByParser() && token.type != TokenType.INVALID)
-            .toList();
-    }
-
     private void consumeWordRest() {
         while (isAlphaNumeric(peek()) || peek() == '_') {
             advance();

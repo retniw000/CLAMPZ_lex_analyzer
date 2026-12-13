@@ -3,6 +3,7 @@ import interpreter.Interpreter;
 import lexer.Lexer;
 import lexer.Token;
 import lexer.TokenType;
+import parser.Grammar;
 import parser.Parser;
 import semantic.SemanticAnalyzer;
 import semantic.Symbol;
@@ -329,6 +330,18 @@ public class ClampzIDE extends JFrame {
     private final FlatButton tokensTab = new FlatButton("TOKENS", null, Kind.TAB);
     private final FlatButton astTab = new FlatButton("AST", null, Kind.TAB);
 
+    // Parse trace: every token the parser read from the symbol table and the rule that matched it
+    private final DefaultTableModel traceModel =
+        new DefaultTableModel(new Object[] {"Step", "Row", "Line", "Token", "Lexeme", "Matched by rule"}, 0) {
+            @Override
+            public boolean isCellEditable(int row, int column) {
+                return false;
+            }
+        };
+    private final JTable traceTable = new JTable(traceModel);
+    private final FlatButton traceTab = new FlatButton("TRACE", null, Kind.TAB);
+    private List<Parser.TraceStep> lastTrace;
+
     private final JLabel fileLabel = themedLabel("", Theme::text);
     private final JLabel pathLabel = themedLabel("", Theme::muted);
     private final JLabel modeTag = new JLabel() {
@@ -546,6 +559,30 @@ public class ClampzIDE extends JFrame {
             changeTable.getColumnModel().getColumn(i).setPreferredWidth(changeWidths[i]);
         }
         changeTable.getColumnModel().getColumn(0).setMaxWidth(64);
+        // Trace: Step | Row | Line | Token | Lexeme | Matched by rule (indented by recursion depth)
+        setUpTable(traceTable, 2, new CellRenderer(col -> switch (col) {
+            case 0, 1, 2 -> theme.muted();
+            case 3 -> theme.keyword();
+            case 5 -> theme.type();
+            default -> theme.text();
+        }, 0, 1, 2) {
+            @Override
+            public Component getTableCellRendererComponent(
+                    JTable table, Object value, boolean selected, boolean focused, int row, int col) {
+                super.getTableCellRendererComponent(table, value, selected, focused, row, col);
+                if (col == 5 && String.valueOf(value).contains("error recovery")) {
+                    setForeground(theme.error());
+                }
+                return this;
+            }
+        });
+        int[] traceWidths = {56, 56, 56, 170, 170, 420};
+        for (int i = 0; i < traceWidths.length; i++) {
+            traceTable.getColumnModel().getColumn(i).setPreferredWidth(traceWidths[i]);
+        }
+        for (int i = 0; i < 3; i++) {
+            traceTable.getColumnModel().getColumn(i).setMaxWidth(70);
+        }
 
         astTree.setFont(CODE_FONT.deriveFont(13f));
         astTree.setRowHeight(22);
@@ -578,6 +615,9 @@ public class ClampzIDE extends JFrame {
         astTab.addActionListener(e -> showResultTab("AST"));
         symbolsTab.addActionListener(e -> showResultTab("Symbols"));
         changesTab.addActionListener(e -> showResultTab("Changes"));
+        resultBody.add(scroll(traceTable, Theme::surface), "Trace");
+        traceTab.addActionListener(e -> showResultTab("Trace"));
+        traceTab.setToolTipText("Each token the parser read from the symbol table, and the grammar rule that matched it");
         showResultTab("Output");
 
         JPanel resultHeader = themedPanel(new BorderLayout(), Theme::surfaceAlt);
@@ -590,6 +630,8 @@ public class ClampzIDE extends JFrame {
         tabs.add(Box.createHorizontalStrut(18));
         tabs.add(astTab);
         tabs.add(Box.createHorizontalStrut(18));
+        tabs.add(traceTab);
+        tabs.add(Box.createHorizontalStrut(18));
         tabs.add(symbolsTab);
         tabs.add(Box.createHorizontalStrut(18));
         tabs.add(changesTab);
@@ -597,6 +639,8 @@ public class ClampzIDE extends JFrame {
         JPanel resultActions = row(Theme::surfaceAlt);
         resultActions.add(menu("Expand", "Expand every node of the AST", () -> setAstExpanded(true)));
         resultActions.add(menu("Collapse", "Collapse the AST to its statements", () -> setAstExpanded(false)));
+        resultActions.add(menu("Grammar", "Show the grammar, its transition diagrams and the LL(1) parsing table",
+            this::showGrammar));
         resultActions.add(menu("Rules", "Show the semantic rule for each syntactic rule", this::showRules));
         resultActions.add(menu("Save report", "Save the tokens, AST and symbol table to a .txt file (Ctrl+Shift+T)",
             this::saveTokens));
@@ -676,6 +720,13 @@ public class ClampzIDE extends JFrame {
         }
     }
 
+    private void updateTraceTab() {
+        int count = traceModel.getRowCount();
+        traceTab.setText(count == 0 ? "TRACE" : "TRACE  " + count);
+        traceTab.revalidate();
+        traceTab.repaint();
+    }
+
     private void showResultTab(String name) {
         resultCards.show(resultBody, name);
         outputTab.selected = name.equals("Output");
@@ -683,7 +734,8 @@ public class ClampzIDE extends JFrame {
         astTab.selected = name.equals("AST");
         symbolsTab.selected = name.equals("Symbols");
         changesTab.selected = name.equals("Changes");
-        for (FlatButton tab : List.of(outputTab, tokensTab, astTab, symbolsTab, changesTab)) {
+        traceTab.selected = name.equals("Trace");
+        for (FlatButton tab : List.of(outputTab, tokensTab, astTab, traceTab, symbolsTab, changesTab)) {
             tab.repaint();
         }
     }
@@ -733,6 +785,400 @@ public class ClampzIDE extends JFrame {
         JOptionPane.showMessageDialog(this, pane, "CLAMPZ semantic rules", JOptionPane.PLAIN_MESSAGE);
     }
 
+    // ---------- Grammar window: productions, FIRST/FOLLOW, transition diagrams, parsing table ----------
+
+    private JDialog grammarWindow;
+
+    private void showGrammar() {
+        if (grammarWindow != null) {
+            grammarWindow.setVisible(true);
+            grammarWindow.toFront();
+            return;
+        }
+
+        JDialog dialog = new JDialog(this, "CLAMPZ grammar  \\u00b7  " + Grammar.RULES.size() + " nonterminals  \\u00b7  "
+            + Grammar.PRODUCTIONS.size() + " productions  \\u00b7  " + (Grammar.TERMINALS.size() - 1) + " terminals",
+            false);
+        CardLayout cards = new CardLayout();
+        JPanel body = themedPanel(cards, Theme::surface);
+
+        // Productions, numbered as the parsing table refers to them
+        JTable productions = grammarTable(new String[] {"No.", "Nonterminal", "", "Production", "Parsed by"});
+        DefaultTableModel productionModel = (DefaultTableModel) productions.getModel();
+        for (Grammar.Rule rule : Grammar.RULES) {
+            for (int i = 0; i < rule.productions().size(); i++) {
+                Grammar.Production p = rule.productions().get(i);
+                productionModel.addRow(new Object[] {"P" + p.number(), i == 0 ? "<" + rule.name() + ">" : "",
+                    i == 0 ? "\\u2192" : "|", p.bodyText(), i == 0 ? rule.method() + "()" : ""});
+            }
+        }
+        setUpTable(productions, 0, new CellRenderer(col -> switch (col) {
+            case 0, 2, 4 -> theme.muted();
+            case 1 -> theme.type();
+            default -> theme.text();
+        }, 0));
+        int[] productionWidths = {60, 200, 30, 560, 180};
+        for (int i = 0; i < productionWidths.length; i++) {
+            productions.getColumnModel().getColumn(i).setPreferredWidth(productionWidths[i]);
+        }
+        productions.getColumnModel().getColumn(0).setMaxWidth(70);
+        productions.getColumnModel().getColumn(2).setMaxWidth(36);
+
+        // FIRST and FOLLOW sets, which the parsing table is built from
+        JTable sets = grammarTable(new String[] {"Nonterminal", "FIRST", "FOLLOW"});
+        DefaultTableModel setModel = (DefaultTableModel) sets.getModel();
+        for (Grammar.Rule rule : Grammar.RULES) {
+            setModel.addRow(new Object[] {"<" + rule.name() + ">",
+                "{ " + String.join(", ", Grammar.FIRST.get(rule.name())) + " }",
+                "{ " + String.join(", ", Grammar.FOLLOW.get(rule.name())) + " }"});
+        }
+        setUpTable(sets, 0, new CellRenderer(col -> col == 0 ? theme.type() : theme.text()));
+        sets.getColumnModel().getColumn(0).setPreferredWidth(200);
+        sets.getColumnModel().getColumn(1).setPreferredWidth(480);
+        sets.getColumnModel().getColumn(2).setPreferredWidth(480);
+
+        // Transition diagrams: pick a nonterminal on the left
+        DiagramPanel diagram = new DiagramPanel();
+        DefaultListModel<String> names = new DefaultListModel<>();
+        Grammar.RULES.forEach(rule -> names.addElement(rule.name()));
+        JList<String> list = new JList<>(names) {
+            @Override
+            public Color getBackground() {
+                return theme == null ? super.getBackground() : theme.surfaceAlt();
+            }
+        };
+        list.setFont(CODE_FONT.deriveFont(13f));
+        list.setFixedCellHeight(24);
+        list.setCellRenderer(new DefaultListCellRenderer() {
+            @Override
+            public Component getListCellRendererComponent(JList<?> l, Object value, int index,
+                    boolean selected, boolean focused) {
+                super.getListCellRendererComponent(l, "<" + value + ">", index, selected, false);
+                setBorder(BorderFactory.createEmptyBorder(0, 12, 0, 12));
+                setBackground(selected ? theme.selection() : theme.surfaceAlt());
+                setForeground(theme.type());
+                return this;
+            }
+        });
+        list.addListSelectionListener(e -> diagram.show(list.getSelectedValue()));
+        list.setSelectedIndex(Grammar.RULES.indexOf(Grammar.rule("statement")));
+        JPanel diagrams = themedPanel(new BorderLayout(), Theme::surface);
+        JScrollPane listScroll = scroll(list, Theme::surfaceAlt);
+        listScroll.setPreferredSize(new Dimension(230, 100));
+        diagrams.add(listScroll, BorderLayout.WEST);
+        diagrams.add(scroll(diagram, Theme::surface), BorderLayout.CENTER);
+        diagrams.add(grammarNote("Each production is one path from the start state 0 to the final state (double circle). "
+            + "An edge with a token is matched against the next token; an edge with a <rule> calls that rule's method."),
+            BorderLayout.SOUTH);
+
+        // LL(1) parsing table: M[nonterminal, next token] = production to use
+        String[] columns = Grammar.TERMINALS.toArray(new String[0]);
+        JTable table = grammarTable(columns);
+        DefaultTableModel tableModel = (DefaultTableModel) table.getModel();
+        for (Grammar.Rule rule : Grammar.RULES) {
+            Object[] cells = new Object[columns.length];
+            for (int c = 0; c < columns.length; c++) {
+                Integer number = Grammar.TABLE.get(rule.name()).get(columns[c]);
+                cells[c] = number == null ? "" : "P" + number;
+            }
+            tableModel.addRow(cells);
+        }
+        setUpTable(table, 0, new CellRenderer(col -> theme.text()) {
+            @Override
+            public Component getTableCellRendererComponent(
+                    JTable t, Object value, boolean selected, boolean focused, int row, int col) {
+                super.getTableCellRendererComponent(t, value, selected, focused, row, col);
+                setHorizontalAlignment(CENTER);
+                String nonterminal = Grammar.RULES.get(row).name();
+                String terminal = columns[col];
+                Integer number = Grammar.TABLE.get(nonterminal).get(terminal);
+                boolean conflict = Grammar.CONFLICTS.stream()
+                    .anyMatch(c -> c.nonterminal().equals(nonterminal) && c.terminal().equals(terminal));
+                setForeground(conflict ? theme.accent() : theme.text());
+                setToolTipText(number == null ? "M[<" + nonterminal + ">, " + terminal + "] is empty: a syntax error"
+                    : "M[<" + nonterminal + ">, " + terminal + "] = P" + number + ":  "
+                        + Grammar.production(number) + (conflict ? "   (conflict resolved: see below)" : ""));
+                return this;
+            }
+        });
+        table.getTableHeader().setDefaultRenderer(new HeaderRenderer() {
+            @Override
+            public Component getTableCellRendererComponent(
+                    JTable t, Object value, boolean selected, boolean focused, int row, int col) {
+                super.getTableCellRendererComponent(t, value, selected, focused, row, col);
+                setText(String.valueOf(value));
+                setHorizontalAlignment(CENTER);
+                setForeground(theme.keyword());
+                return this;
+            }
+        });
+        table.setAutoResizeMode(JTable.AUTO_RESIZE_OFF);
+        for (int c = 0; c < columns.length; c++) {
+            int width = table.getFontMetrics(table.getFont()).stringWidth(columns[c]) + 34;
+            table.getColumnModel().getColumn(c).setPreferredWidth(Math.max(58, width));
+        }
+        // Nonterminal names stay in view while the table scrolls sideways
+        JTable rowNames = grammarTable(new String[] {"Nonterminal"});
+        Grammar.RULES.forEach(rule -> ((DefaultTableModel) rowNames.getModel()).addRow(new Object[] {"<" + rule.name() + ">"}));
+        setUpTable(rowNames, 0, new CellRenderer(col -> theme.type()));
+        rowNames.setPreferredScrollableViewportSize(new Dimension(210, 100));
+        JScrollPane tableScroll = scroll(table, Theme::surface);
+        tableScroll.setRowHeaderView(rowNames);
+        tableScroll.setCorner(ScrollPaneConstants.UPPER_LEFT_CORNER, rowNames.getTableHeader());
+        StringBuilder note = new StringBuilder("Rows: nonterminals. Columns: the next token ($ = end of file). "
+            + "An empty cell means a syntax error. Hover a cell to see its production.");
+        for (Grammar.Conflict c : Grammar.CONFLICTS) {
+            note.append("  Conflict at M[<").append(c.nonterminal()).append(">, ").append(c.terminal()).append("]: ")
+                .append(c.reason());
+        }
+        JPanel tableView = themedPanel(new BorderLayout(), Theme::surface);
+        tableView.add(tableScroll, BorderLayout.CENTER);
+        tableView.add(grammarNote(note.toString()), BorderLayout.SOUTH);
+
+        body.add(scroll(productions, Theme::surface), "Productions");
+        body.add(scroll(sets, Theme::surface), "First");
+        body.add(diagrams, "Diagrams");
+        body.add(tableView, "Table");
+
+        // Tabs along the top, in the same style as the result panel
+        String[][] views = {
+            {"Productions", "PRODUCTIONS"}, {"First", "FIRST & FOLLOW"},
+            {"Diagrams", "TRANSITION DIAGRAMS"}, {"Table", "PARSING TABLE"}};
+        List<FlatButton> tabButtons = new ArrayList<>();
+        JPanel tabs = row(Theme::surfaceAlt);
+        tabs.setBorder(BorderFactory.createCompoundBorder(
+            new SideBorder(false, true), BorderFactory.createEmptyBorder(0, 14, 0, 14)));
+        for (String[] view : views) {
+            FlatButton tab = new FlatButton(view[1], null, Kind.TAB);
+            tab.addActionListener(e -> {
+                cards.show(body, view[0]);
+                tabButtons.forEach(b -> {
+                    b.selected = b == tab;
+                    b.repaint();
+                });
+            });
+            tabButtons.add(tab);
+            if (tabs.getComponentCount() > 0) {
+                tabs.add(Box.createHorizontalStrut(18));
+            }
+            tabs.add(tab);
+        }
+        tabButtons.get(0).selected = true;
+
+        JPanel content = themedPanel(new BorderLayout(), Theme::surface);
+        content.add(tabs, BorderLayout.NORTH);
+        content.add(body, BorderLayout.CENTER);
+        dialog.setContentPane(content);
+        dialog.setSize(1180, 720);
+        dialog.setLocationRelativeTo(this);
+        grammarWindow = dialog;
+        dialog.setVisible(true);
+    }
+
+    // A read-only table for the grammar window, coloured by the current theme
+    private JTable grammarTable(String[] columns) {
+        JTable table = new JTable(new DefaultTableModel(columns, 0) {
+            @Override
+            public boolean isCellEditable(int row, int column) {
+                return false;
+            }
+        }) {
+            @Override
+            public Color getBackground() {
+                return theme == null ? super.getBackground() : theme.surface();
+            }
+        };
+        table.getTableHeader().setBackground(theme.surface());
+        return table;
+    }
+
+    private JComponent grammarNote(String text) {
+        JTextArea note = new JTextArea(text) {
+            @Override
+            public Color getBackground() {
+                return theme == null ? super.getBackground() : theme.surfaceAlt();
+            }
+
+            @Override
+            public Color getForeground() {
+                return theme == null ? super.getForeground() : theme.muted();
+            }
+        };
+        note.setEditable(false);
+        note.setLineWrap(true);
+        note.setWrapStyleWord(true);
+        note.setFont(UI_FONT.deriveFont(12.5f));
+        note.setBorder(BorderFactory.createCompoundBorder(
+            new SideBorder(true, false), BorderFactory.createEmptyBorder(8, 14, 8, 14)));
+        return note;
+    }
+
+    // Draws the transition diagram of one nonterminal: states as circles, one row (path) per production
+    private class DiagramPanel extends JPanel {
+        private static final int R = 15;
+        private static final int LANE = 58;
+        private static final int TOP = 92;
+        private static final int LEFT = 90;
+
+        private Grammar.Diagram diagram;
+        private String method = "";
+
+        void show(String nonterminal) {
+            if (nonterminal == null) {
+                return;
+            }
+            diagram = Grammar.diagram(nonterminal);
+            method = Grammar.rule(nonterminal).method();
+            revalidate();
+            repaint();
+        }
+
+        @Override
+        public Color getBackground() {
+            return theme == null ? super.getBackground() : theme.surface();
+        }
+
+        private Font labelFont() {
+            return CODE_FONT.deriveFont(13f);
+        }
+
+        // Width of one edge: room for the longest label on this diagram
+        private int column() {
+            FontMetrics fm = getFontMetrics(labelFont());
+            int widest = 0;
+            for (List<Grammar.Edge> path : diagram.paths()) {
+                for (Grammar.Edge edge : path) {
+                    widest = Math.max(widest, fm.stringWidth(edge.label()));
+                }
+            }
+            return Math.max(96, widest + 56);
+        }
+
+        private int longestPath() {
+            return diagram.paths().stream().mapToInt(List::size).max().orElse(1);
+        }
+
+        @Override
+        public Dimension getPreferredSize() {
+            if (diagram == null) {
+                return new Dimension(400, 300);
+            }
+            return new Dimension(LEFT + longestPath() * column() + R + 80,
+                TOP + diagram.paths().size() * LANE + 20);
+        }
+
+        @Override
+        protected void paintComponent(Graphics g) {
+            super.paintComponent(g);
+            if (diagram == null) {
+                return;
+            }
+            Graphics2D g2 = (Graphics2D) g.create();
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+
+            List<List<Grammar.Edge>> paths = diagram.paths();
+            int col = column();
+            int bend = (int) (col * 0.32);
+            int x0 = LEFT;
+            int xF = LEFT + longestPath() * col;
+            int yMid = TOP + (paths.size() - 1) * LANE / 2;
+
+            g2.setColor(theme.type());
+            g2.setFont(CODE_FONT.deriveFont(Font.BOLD, 17f));
+            g2.drawString("<" + diagram.nonterminal() + ">", 24, 34);
+            g2.setColor(theme.muted());
+            g2.setFont(UI_FONT.deriveFont(12.5f));
+            g2.drawString("parsed by " + method + "()   \\u00b7   " + paths.size()
+                + (paths.size() == 1 ? " production" : " productions") + "   \\u00b7   states 0 to "
+                + diagram.finalState(), 24, 56);
+
+            // Arrow into the start state
+            g2.setStroke(new BasicStroke(1.4f));
+            g2.setColor(theme.muted());
+            drawArrow(g2, new int[] {x0 - R - 42, x0 - R}, new int[] {yMid, yMid});
+            g2.setFont(UI_FONT.deriveFont(11f));
+            g2.drawString("start", x0 - R - 44, yMid - 8);
+
+            FontMetrics fm = g2.getFontMetrics(labelFont());
+            for (int lane = 0; lane < paths.size(); lane++) {
+                int y = TOP + lane * LANE;
+                List<Grammar.Edge> path = paths.get(lane);
+                for (int j = 0; j < path.size(); j++) {
+                    Grammar.Edge edge = path.get(j);
+                    boolean fromStart = j == 0;
+                    boolean toFinal = j == path.size() - 1;
+                    int fromX = x0 + j * col;
+                    int toX = x0 + (j + 1) * col;
+                    int[] p1 = fromStart ? new int[] {x0 + bend, y} : new int[] {fromX + R, y};
+                    int[] p2 = toFinal ? new int[] {xF - bend, y} : new int[] {toX - R, y};
+                    List<int[]> points = new ArrayList<>();
+                    if (fromStart) {
+                        points.add(onCircle(x0, yMid, p1[0], p1[1]));
+                    }
+                    points.add(p1);
+                    points.add(p2);
+                    if (toFinal) {
+                        points.add(onCircle(xF, yMid, p2[0], p2[1]));
+                    }
+                    g2.setColor(theme.muted());
+                    drawArrow(g2, points.stream().mapToInt(p -> p[0]).toArray(),
+                        points.stream().mapToInt(p -> p[1]).toArray());
+
+                    String label = edge.label();
+                    boolean nonterminal = Grammar.isNonterminal(label);
+                    g2.setFont(nonterminal ? labelFont() : labelFont().deriveFont(Font.BOLD));
+                    g2.setColor(label.equals(Grammar.EPSILON) ? theme.muted()
+                        : nonterminal ? theme.type() : theme.keyword());
+                    int labelX = (p1[0] + p2[0]) / 2 - fm.stringWidth(label) / 2;
+                    g2.drawString(label, labelX, y - 7);
+
+                    if (!toFinal) {
+                        drawState(g2, toX, y, edge.to(), false);
+                    }
+                }
+            }
+            drawState(g2, x0, yMid, 0, false);
+            drawState(g2, xF, yMid, diagram.finalState(), true);
+            g2.dispose();
+        }
+
+        // The point on a state's circle facing (towardX, towardY)
+        private int[] onCircle(int cx, int cy, int towardX, int towardY) {
+            double dx = towardX - cx;
+            double dy = towardY - cy;
+            double length = Math.max(1, Math.hypot(dx, dy));
+            return new int[] {(int) Math.round(cx + dx / length * R), (int) Math.round(cy + dy / length * R)};
+        }
+
+        private void drawState(Graphics2D g2, int x, int y, int number, boolean isFinal) {
+            g2.setColor(theme.surface());
+            g2.fillOval(x - R, y - R, 2 * R, 2 * R);
+            g2.setColor(isFinal ? theme.accent() : theme.text());
+            g2.setStroke(new BasicStroke(1.6f));
+            g2.drawOval(x - R, y - R, 2 * R, 2 * R);
+            if (isFinal) {
+                g2.drawOval(x - R + 4, y - R + 4, 2 * R - 8, 2 * R - 8);
+            }
+            g2.setFont(CODE_FONT.deriveFont(12f));
+            String text = String.valueOf(number);
+            FontMetrics fm = g2.getFontMetrics();
+            g2.drawString(text, x - fm.stringWidth(text) / 2, y + fm.getAscent() / 2 - 2);
+            g2.setStroke(new BasicStroke(1.4f));
+        }
+
+        // A polyline with an arrowhead at its last point
+        private void drawArrow(Graphics2D g2, int[] xs, int[] ys) {
+            g2.drawPolyline(xs, ys, xs.length);
+            int n = xs.length - 1;
+            double angle = Math.atan2(ys[n] - ys[n - 1], xs[n] - xs[n - 1]);
+            int size = 8;
+            int[] hx = {xs[n], (int) (xs[n] - size * Math.cos(angle - 0.4)), (int) (xs[n] - size * Math.cos(angle + 0.4))};
+            int[] hy = {ys[n], (int) (ys[n] - size * Math.sin(angle - 0.4)), (int) (ys[n] - size * Math.sin(angle + 0.4))};
+            g2.fillPolygon(hx, hy, 3);
+        }
+    }
+
     // ---------- Theme switching ----------
 
     private void toggleTheme() {
@@ -755,7 +1201,7 @@ public class ClampzIDE extends JFrame {
         output.setSelectionColor(theme.selection());
         output.setCaretColor(theme.surface());
 
-        for (JTable table : List.of(tokenTable, symbolTable, changeTable)) {
+        for (JTable table : List.of(tokenTable, traceTable, symbolTable, changeTable)) {
             table.setBackground(theme.surface());
             table.setForeground(theme.text());
             table.setGridColor(theme.border());
@@ -1036,8 +1482,25 @@ public class ClampzIDE extends JFrame {
             stage = Stage.PARSER;
             System.out.println();
             System.out.println("=== CLAMPZ PARSER (AST) ===");
-            Parser parser = new Parser(Lexer.forParser(tokens));
+            // The parser reads the symbol table one row (one token) at a time; the trace records each one
+            Parser parser = new Parser(lexer.SymbolTable.reader(tokens));
+            parser.enableTrace();
             List<Parser.Stmt> statements = parser.parse();
+            List<Parser.TraceStep> trace = parser.getTrace();
+            boolean traceTruncated = parser.isTraceTruncated();
+            SwingUtilities.invokeLater(() -> {
+                lastTrace = trace;
+                for (Parser.TraceStep step : trace) {
+                    String rule = step.rule().contains(" ") ? "(" + step.rule() + ")" : "<" + step.rule() + ">";
+                    traceModel.addRow(new Object[] {step.step(), step.row(), step.token().line,
+                        step.token().type, step.token().lexeme, "  ".repeat(step.depth()) + rule});
+                }
+                if (traceTruncated) {
+                    traceModel.addRow(new Object[] {null, null, null, null, null,
+                        "(trace stops here: the program is too long to trace in full)"});
+                }
+                updateTraceTab();
+            });
             List<ClampzError> parseErrors = ClampzError.withoutKnockOns(lexErrors, parser.getErrors());
             int totalErrors = lexErrors.size() + parseErrors.size();
             if (totalErrors > 0) {
@@ -1486,6 +1949,7 @@ public class ClampzIDE extends JFrame {
         tokenTable.setTransferHandler(fileDropHandler(tokenTable.getTransferHandler()));
         symbolTable.setTransferHandler(fileDropHandler(symbolTable.getTransferHandler()));
         changeTable.setTransferHandler(fileDropHandler(changeTable.getTransferHandler()));
+        traceTable.setTransferHandler(fileDropHandler(traceTable.getTransferHandler()));
     }
 
     private TransferHandler fileDropHandler(TransferHandler fallback) {
@@ -1603,10 +2067,13 @@ public class ClampzIDE extends JFrame {
         astModel.setRoot(new DefaultMutableTreeNode(new AstLabel(null, "Program", "(not parsed yet)", 0)));
         symbolModel.setRowCount(0);
         changeModel.setRowCount(0);
+        traceModel.setRowCount(0);
         lastSymbolText = null;
         lastChangeText = null;
+        lastTrace = null;
         updateTokenTab();
         updateAstTab();
+        updateTraceTab();
         updateSemanticTabs();
     }
 
@@ -1623,9 +2090,20 @@ public class ClampzIDE extends JFrame {
             appendTree(out, lastAst, "", true, true);
             out.append(rule).append("Total statements: ").append(lastAst.getChildCount()).append("\n");
         }
+        if (lastTrace != null) {
+            out.append("\\nPARSE TRACE (tokens read one at a time from the symbol table)\\n").append(rule);
+            out.append(String.format("%-6s %-5s %-5s %-20s %-20s %s%n",
+                "Step", "Row", "Line", "Token", "Lexeme", "Matched by rule"));
+            for (Parser.TraceStep step : lastTrace) {
+                String name = step.rule().contains(" ") ? "(" + step.rule() + ")" : "<" + step.rule() + ">";
+                out.append(String.format("%-6d %-5d %-5d %-20s %-20s %s%s%n", step.step(), step.row(),
+                    step.token().line, step.token().type, step.token().lexeme.replaceAll("\\\\s+", " "),
+                    "  ".repeat(step.depth()), name));
+            }
+        }
         if (lastSymbolText != null) {
-            out.append("\nSYMBOL TABLE\n").append(lastSymbolText);
-            out.append("\nCHANGES IN SYMBOL TABLE VALUES\n").append(lastChangeText);
+            out.append("\\nSYMBOL TABLE\\n").append(lastSymbolText);
+            out.append("\\nCHANGES IN SYMBOL TABLE VALUES\\n").append(lastChangeText);
         }
         return out.toString();
     }

@@ -1,12 +1,22 @@
 package parser;
 
 import diagnostics.ClampzError;
+import lexer.SymbolTable;
 import lexer.Token;
 import lexer.TokenType;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
+// Recursive-descent parser for CLAMPZ.
+//
+// Every nonterminal of the grammar (Grammar.java) is parsed by the method of the same name,
+// which calls the methods of the nonterminals on its right-hand side. One token of lookahead
+// is enough to choose every alternative, so the grammar is LL(1) and has a parsing table.
+//
+// Input comes from the lexer's symbol table, read one row (one token) at a time, only when
+// the parser needs the next token.
 public class Parser {
 
     // =========================================================================
@@ -16,7 +26,15 @@ public class Parser {
     // Stop collecting after this many errors; later ones are usually knock-on effects
     private static final int MAX_ERRORS = 25;
 
-    private final List<Token> tokens;
+    // Longest parse trace kept, so a huge program can't use up memory
+    private static final int MAX_TRACE = 20_000;
+
+    // Where the tokens come from: the symbol table, one row at a time
+    private final SymbolTable.Reader input;
+
+    // Tokens read from the symbol table so far, and the table row each one came from
+    private final List<Token> tokens = new ArrayList<>();
+    private final List<Integer> rows = new ArrayList<>();
     private int current = 0;
 
     // Every syntax error found. The parser recovers after each one (panic mode)
@@ -32,16 +50,44 @@ public class Parser {
     // so a mistake inside main's body doesn't also cause a "no main" error
     private Token mainHeader;
 
+    // One step per token matched: which table row it came from and which grammar rule matched it.
+    // Null unless enableTrace() was called.
+    private List<TraceStep> trace;
+    private boolean traceTruncated;
+
+    // depth = how many rule methods were active (how deep the recursive descent was)
+    public record TraceStep(int step, int row, Token token, String rule, int depth) { }
+
+    public Parser(SymbolTable.Reader input) {
+        this.input = input;
+    }
+
+    // Parse the tokens of a symbol table
     public Parser(List<Token> tokens) {
-        this.tokens = tokens;
+        this(SymbolTable.reader(tokens));
     }
 
     public List<ClampzError> getErrors() {
         return errors;
     }
 
-    // Parse the entire program. Like C, a program needs exactly one main function,
-    // and only declarations (variables, classes, functions) may appear outside it.
+    // Record a trace step for every token the parser matches
+    public void enableTrace() {
+        trace = new ArrayList<>();
+    }
+
+    public List<TraceStep> getTrace() {
+        return trace == null ? List.of() : trace;
+    }
+
+    // True if the program was longer than MAX_TRACE tokens and the trace stops early
+    public boolean isTraceTruncated() {
+        return traceTruncated;
+    }
+
+    // <program> -> <topLevelDeclaration> <program> | (empty)
+    // Like C, a program needs exactly one main function, and only declarations
+    // (variables, classes, functions) may appear outside it.
     // Returns every statement that parsed; check getErrors() for the ones that did not.
     public List<Stmt> parse() {
         List<Stmt> statements = new ArrayList<>();
@@ -81,27 +127,40 @@ public class Parser {
         return statements;
     }
 
-    // Anything allowed outside main: a C-style main, a global variable, a class, or a function
+    // <topLevelDeclaration> -> <type> <declarationAfterType> | void main <functionRest>
+    //                        | <functionDeclaration> | <classDeclaration>
     private Stmt topLevelDeclaration() {
-        // int main() { ... }  /  void main() { ... }  (same as func int main() / func void main())
-        if (checkMainReturnType() && checkNext(TokenType.MAIN)) {
-            Token returnType = advance();
-            Token name = advance();
-            return finishFunction(returnType, name);
+        if (checkType()) {
+            return declarationAfterType(type());
         }
 
-        if (check(TokenType.FUNC) || check(TokenType.CLASS) || check(TokenType.INT) || check(TokenType.FLOAT)
-                || check(TokenType.BOOL) || check(TokenType.STRING) || check(TokenType.CACHE)) {
-            return statement();
+        if (check(TokenType.VOID)) {
+            Token returnType = advance();
+            Token name = consume(TokenType.MAIN, "Outside 'func', only main can be written as 'void main()'. "
+                + "Declare other functions as 'func void name()'.");
+            return functionRest(returnType, name);
+        }
+
+        if (check(TokenType.FUNC)) {
+            return functionDeclaration();
+        }
+
+        if (check(TokenType.CLASS)) {
+            return classDeclaration();
         }
 
         throw error(peek(), "Only declarations (variables, classes and functions) are allowed outside main. "
             + "Move this statement inside main().");
     }
 
-    private boolean checkMainReturnType() {
-        return check(TokenType.INT) || check(TokenType.VOID) || check(TokenType.FLOAT)
-            || check(TokenType.BOOL) || check(TokenType.STRING);
+    // <declarationAfterType> -> main <functionRest> | IDENTIFIER <variableRest>
+    // (int main() { ... } is the C-style way to write func int main() { ... })
+    private Stmt declarationAfterType(Token type) {
+        if (check(TokenType.MAIN)) {
+            return functionRest(type, advance());
+        }
+        Token name = consume(TokenType.IDENTIFIER, "Expected a variable name.");
+        return variableRest(type, name);
     }
 
     // =========================================================================
@@ -444,347 +503,140 @@ public class Parser {
     }
 
     // =========================================================================
-    // 3. STATEMENT PARSERS
+    // 3. STATEMENT PARSERS (one method per nonterminal of the grammar)
     // =========================================================================
 
+    // <statement> -> <variableDeclaration> | <functionDeclaration> | <classDeclaration>
+    //   | <printStatement> | <readStatement> | <conditionalStatement> | <forStatement>
+    //   | <loopControl> | <returnStatement> | <snapshotStatement> | <createStatement>
+    //   | <persistStatement> | <destroyStatement> | <undoStatement> | <swapStatement>
+    //   | <watchStatement> | <identifierStatement>
+    // The next token alone picks the alternative: this switch is the <statement> row of the parsing table.
     private Stmt statement() {
-        if (matchType()) {
-            return variableDeclaration(previous());
+        switch (peek().type) {
+            case INT: case FLOAT: case BOOL: case STRING: case CACHE:
+                return variableDeclaration();
+            case FUNC:
+                return functionDeclaration();
+            case CLASS:
+                return classDeclaration();
+            case PRINT:
+                return printStatement();
+            case READ:
+                return readStatement();
+            case ON:
+                return conditionalStatement();
+            case FOR:
+                return forStatement();
+            case STOP: case SKIP:
+                return loopControl();
+            case RETURN:
+                return returnStatement();
+            case SNAPSHOT:
+                return snapshotStatement();
+            case CREATE:
+                return createStatement();
+            case PERSIST:
+                return persistStatement();
+            case DESTROY:
+                return destroyStatement();
+            case UNDO:
+                return undoStatement();
+            case SWAP:
+                return swapStatement();
+            case WATCH:
+                return watchStatement();
+            case IDENTIFIER:
+                return identifierStatement();
+            default:
+                throw error(peek(), "Expected a declaration, assignment, or statement.");
         }
-
-        if (match(TokenType.FUNC)) {
-            return functionDeclaration();
-        }
-
-        if (match(TokenType.PRINT)) {
-            return printStatement();
-        }
-
-        if (match(TokenType.READ)) {
-            return readStatement();
-        }
-
-        if (match(TokenType.ON)) {
-            return conditionalStatement();
-        }
-
-        if (match(TokenType.FOR)) {
-            return forStatement();
-        }
-
-        if (match(TokenType.STOP)) {
-            Token keyword = previous();
-            consume(TokenType.SEMICOLON, "Expected ';' after stop.");
-            return new LoopControl(keyword, true);
-        }
-
-        if (match(TokenType.SKIP)) {
-            Token keyword = previous();
-            consume(TokenType.SEMICOLON, "Expected ';' after skip.");
-            return new LoopControl(keyword, false);
-        }
-
-        if (match(TokenType.RETURN)) {
-            return returnStatement();
-        }
-
-        if (KeywordNoise(TokenType.SNAPSHOT, "snap", "shot")) {
-            return snapshotStatement();
-        }
-
-        if (match(TokenType.CLASS)) {
-            return classDeclaration();
-        }
-
-        if (match(TokenType.CREATE)) {
-            return createStatement();
-        }
-
-        if (match(TokenType.PERSIST)) {
-            return persistStatement();
-        }
-
-        if (match(TokenType.DESTROY)) {
-            return destroyStatement();
-        }
-
-        if (match(TokenType.UNDO)) {
-            return undoStatement();
-        }
-
-        if (match(TokenType.SWAP)) {
-            return swapStatement();
-        }
-
-        if (match(TokenType.WATCH)) {
-            return watchStatement();
-        }
-
-        if (check(TokenType.IDENTIFIER)) {
-            if (checkNext(TokenType.DOT)) {
-                return memberStatement();
-            }
-            if (checkNext(TokenType.LEFT_PARENTHESIS)) {
-                return callStatement();
-            }
-            return assignment();
-        }
-
-        throw error(peek(), "Expected a declaration, assignment, or statement.");
     }
 
-    private Stmt variableDeclaration(Token type) {
+    // ---------- Declarations ----------
+
+    // <type> -> int | float | bool | string | cache
+    private Token type() {
+        if (checkType()) {
+            return advance();
+        }
+        throw error(peek(), "Expected a type (int, float, bool, string or cache).");
+    }
+
+    // <variableDeclaration> -> <type> IDENTIFIER <variableRest>
+    private VarDeclaration variableDeclaration() {
+        Token type = type();
         Token name = consume(TokenType.IDENTIFIER, "Expected a variable name.");
+        return variableRest(type, name);
+    }
 
-        Expr minLimit = null;
-        Expr maxLimit = null;
-
-        if (KeywordNoise(TokenType.LIMIT, "lim", "it")) {
-            consume(TokenType.LEFT_PARENTHESIS, "Expected '(' after 'limit'.");
-            minLimit = expression();
-            consume(TokenType.COMMA, "Expected ',' between limit bounds.");
-            maxLimit = expression();
-            consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after limit bounds.");
-        }
-
-        Expr initializer = null;
-        if (match(TokenType.ASSIGN)) {
-            initializer = expression();
-        }
-
+    // <variableRest> -> <limit> <initializer> ;
+    private VarDeclaration variableRest(Token type, Token name) {
+        Expr[] bounds = limit();
+        Expr initializer = initializer();
         consume(TokenType.SEMICOLON, "Expected ';' after variable declaration.");
-        return new VarDeclaration(type, name, minLimit, maxLimit, initializer);
+        return new VarDeclaration(type, name, bounds == null ? null : bounds[0],
+            bounds == null ? null : bounds[1], initializer);
     }
 
-    private Stmt assignment() {
-        return assignmentStatement(true);
-    }
-
-    private Stmt assignmentStatement(boolean consumeSemicolon) {
-        Token name = consume(TokenType.IDENTIFIER, "Expected a variable name.");
-
-        if (match(TokenType.INCREMENT)) {
-            if (consumeSemicolon) {
-                consume(TokenType.SEMICOLON, "Expected ';' after increment.");
-            }
-            return new Increment(name, 1);
+    // <limit> -> limit ( <expression> , <expression> ) | (empty)
+    private Expr[] limit() {
+        if (!match(TokenType.LIMIT)) {
+            return null;
         }
+        consume(TokenType.LEFT_PARENTHESIS, "Expected '(' after 'limit'.");
+        Expr min = expression();
+        consume(TokenType.COMMA, "Expected ',' between limit bounds.");
+        Expr max = expression();
+        consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after limit bounds.");
+        return new Expr[] {min, max};
+    }
 
-        if (match(TokenType.DECREMENT)) {
-            if (consumeSemicolon) {
-                consume(TokenType.SEMICOLON, "Expected ';' after decrement.");
-            }
-            return new Increment(name, -1);
+    // <initializer> -> = <expression> | (empty)
+    private Expr initializer() {
+        return match(TokenType.ASSIGN) ? expression() : null;
+    }
+
+    // <functionDeclaration> -> func <functionHeader>
+    private FunctionDecl functionDeclaration() {
+        consume(TokenType.FUNC, "Expected 'func'.");
+        return functionHeader();
+    }
+
+    // <functionHeader> -> main <functionRest> | <returnType> <functionName> <functionRest>
+    private FunctionDecl functionHeader() {
+        if (check(TokenType.MAIN)) {
+            return functionRest(null, advance());
         }
+        Token returnType = returnType();
+        Token name = functionName();
+        return functionRest(returnType, name);
+    }
 
-        consume(TokenType.ASSIGN, "Expected '=' after variable name.");
-        Expr value = expression();
-
-        if (consumeSemicolon) {
-            consume(TokenType.SEMICOLON, "Expected ';' after assignment.");
+    // <returnType> -> void | <type>
+    private Token returnType() {
+        if (check(TokenType.VOID)) {
+            return advance();
         }
-
-        return new Assignment(name, value);
-    }
-
-    // return [expression] ;  -- checked against the enclosing function's return type
-    private Stmt returnStatement() {
-        Token keyword = previous();
-        Expr value = null;
-        if (!check(TokenType.SEMICOLON)) {
-            value = expression();
+        if (checkType()) {
+            return type();
         }
-        consume(TokenType.SEMICOLON, "Expected ';' after return statement.");
+        throw error(peek(), "Expected return type after 'func'.");
+    }
 
-        // The statement itself is well-formed, so these are reported without stopping the parse
-        if (currentFunctionName == null) {
-            report(errorAt(keyword, "'return' can only be used inside a function."));
-        } else {
-            String function = "'" + currentFunctionName.lexeme + "'";
-            if (currentReturnType != null && currentReturnType.type == TokenType.VOID && value != null) {
-                report(errorAt(keyword, "Function " + function + " is void, so it cannot return a value."));
-            }
-            if (currentReturnType != null && currentReturnType.type != TokenType.VOID && value == null) {
-                String type = currentReturnType.lexeme;
-                String article = "aeiou".indexOf(type.charAt(0)) >= 0 ? "an " : "a ";
-                report(errorAt(keyword, "Function " + function + " must return " + article + type + " value."));
-            }
+    // <functionName> -> IDENTIFIER | main
+    private Token functionName() {
+        if (check(TokenType.IDENTIFIER) || check(TokenType.MAIN)) {
+            return advance();
         }
-        return new ReturnStatement(keyword, value);
+        throw error(peek(), "Expected function name or 'main'.");
     }
 
-    private Stmt printStatement() {
-        consume(TokenType.LEFT_PARENTHESIS, "Expected '(' after print.");
-        Expr value = expression();
-        consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after print value.");
-        consume(TokenType.SEMICOLON, "Expected ';' after print statement.");
-        return new PrintStatement(value);
-    }
-
-    private Stmt readStatement() {
-        boolean hasParen = match(TokenType.LEFT_PARENTHESIS);
-        Token name = consume(TokenType.IDENTIFIER, "Expected variable name in 'read' statement.");
-        if (hasParen) {
-            consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after variable name.");
-        }
-        consume(TokenType.SEMICOLON, "Expected ';' after 'read' statement.");
-        return new ReadStatement(name);
-    }
-
-    private Stmt snapshotStatement() {
-        consume(TokenType.LEFT_PARENTHESIS, "Expected '(' after 'snapshot'.");
-        Token target = consume(TokenType.IDENTIFIER, "Expected variable or object name in 'snapshot'.");
-        consume(TokenType.COMMA, "Expected ',' after target variable.");
-        Token label = consume(TokenType.STRING_LITERAL, "Expected string label in 'snapshot'.");
-        consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after snapshot label.");
-        consume(TokenType.SEMICOLON, "Expected ';' after snapshot statement.");
-        return new SnapshotStatement(target, label);
-    }
-
-    private Stmt undoStatement() {
-        consume(TokenType.LEFT_PARENTHESIS, "Expected '(' after 'undo'.");
-        Token target = consume(TokenType.IDENTIFIER, "Expected variable or object name in 'undo'.");
-        consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after undo target.");
-        consume(TokenType.SEMICOLON, "Expected ';' after undo statement.");
-        return new UndoStatement(target);
-    }
-
-    private Stmt swapStatement() {
-        boolean hasParen = match(TokenType.LEFT_PARENTHESIS);
-        Token first = consume(TokenType.IDENTIFIER, "Expected first variable name in 'swap'.");
-        consume(TokenType.COMMA, "Expected ',' between variables in 'swap'.");
-        Token second = consume(TokenType.IDENTIFIER, "Expected second variable name in 'swap'.");
-        if (hasParen) {
-            consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after swap variables.");
-        }
-        consume(TokenType.SEMICOLON, "Expected ';' after swap statement.");
-        return new SwapStatement(first, second);
-    }
-
-    private Stmt watchStatement() {
-        boolean hasParen = match(TokenType.LEFT_PARENTHESIS);
-        Token target = consume(TokenType.IDENTIFIER, "Expected variable name to watch.");
-        if (hasParen) {
-            consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after watched variable.");
-        }
-        List<Stmt> body = block();
-        return new WatchStatement(target, body);
-    }
-
-    private Stmt classDeclaration() {
-        Token name = consume(TokenType.IDENTIFIER, "Expected class name after 'class'.");
-        consume(TokenType.LEFT_BRACE, "Expected '{' before class body.");
-
-        List<VarDeclaration> fields = new ArrayList<>();
-        List<FunctionDecl> methods = new ArrayList<>();
-
-        boolean outerInsideClass = insideClass;
-        insideClass = true;
-        try {
-            while (!check(TokenType.RIGHT_BRACE) && !isAtEnd()) {
-                if (matchType()) {
-                    fields.add((VarDeclaration) variableDeclaration(previous()));
-                } else if (match(TokenType.FUNC)) {
-                    methods.add((FunctionDecl) functionDeclaration());
-                } else {
-                    throw error(peek(), "Expected field declaration or 'func' method inside class body.");
-                }
-            }
-        } finally {
-            insideClass = outerInsideClass;
-        }
-
-        consume(TokenType.RIGHT_BRACE, "Expected '}' after class body.");
-        return new ClassDecl(name, fields, methods);
-    }
-
-    private Stmt createStatement() {
-        consume(TokenType.LEFT_PARENTHESIS, "Expected '(' after 'create'.");
-        Token className = consume(TokenType.IDENTIFIER, "Expected class name in 'create'.");
-        consume(TokenType.COMMA, "Expected ',' between class name and instance name.");
-        Token instanceName = consume(TokenType.IDENTIFIER, "Expected instance name in 'create'.");
-        consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after 'create' arguments.");
-        consume(TokenType.SEMICOLON, "Expected ';' after 'create' statement.");
-        return new CreateStatement(className, instanceName);
-    }
-
-    private Stmt persistStatement() {
-        consume(TokenType.LEFT_PARENTHESIS, "Expected '(' after 'persist'.");
-        Token target = consume(TokenType.IDENTIFIER, "Expected variable or instance name in 'persist'.");
-        consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after persisted target.");
-        consume(TokenType.SEMICOLON, "Expected ';' after 'persist' statement.");
-        return new PersistStatement(target);
-    }
-
-    private Stmt destroyStatement() {
-        consume(TokenType.LEFT_PARENTHESIS, "Expected '(' after 'destroy'.");
-        Token target = null;
-        if (!check(TokenType.RIGHT_PARENTHESIS)) {
-            target = consume(TokenType.IDENTIFIER, "Expected instance or class name in 'destroy'.");
-        }
-        consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after 'destroy' arguments.");
-        consume(TokenType.SEMICOLON, "Expected ';' after 'destroy' statement.");
-        return new DestroyStatement(target);
-    }
-
-    private Stmt memberStatement() {
-        Expr expr = primary();
-
-        if (expr instanceof MethodCallExpr) {
-            consume(TokenType.SEMICOLON, "Expected ';' after method call.");
-            return new MethodCallStatement((MethodCallExpr) expr);
-        }
-
-        if (expr instanceof GetExpr) {
-            GetExpr get = (GetExpr) expr;
-            consume(TokenType.ASSIGN, "Expected '=' after object field.");
-            Expr value = expression();
-            consume(TokenType.SEMICOLON, "Expected ';' after field assignment.");
-            return new FieldAssignment(get.object, get.name, value);
-        }
-
-        throw error(peek(), "Invalid member access statement.");
-    }
-
-    private Stmt functionDeclaration() {
-        Token returnType = null;
-        Token name;
-
-        if (match(TokenType.MAIN)) {
-            name = previous();
-        } else {
-            if (match(TokenType.VOID) || matchType()) {
-                returnType = previous();
-            } else {
-                throw error(peek(), "Expected return type after 'func'.");
-            }
-
-            if (match(TokenType.IDENTIFIER, TokenType.MAIN)) {
-                name = previous();
-            } else {
-                throw error(peek(), "Expected function name or 'main'.");
-            }
-        }
-
-        return finishFunction(returnType, name);
-    }
-
+    // <functionRest> -> ( <parameterList> ) <block>
     // Parameters and body, shared by 'func ...' declarations and C-style 'int main()'
-    private Stmt finishFunction(Token returnType, Token name) {
+    private FunctionDecl functionRest(Token returnType, Token name) {
         consume(TokenType.LEFT_PARENTHESIS, "Expected '(' after function name.");
-        List<Parameter> parameters = new ArrayList<>();
-
-        if (!check(TokenType.RIGHT_PARENTHESIS)) {
-            do {
-                if (!matchType()) {
-                    throw error(peek(), "Expected parameter type.");
-                }
-                Token paramType = previous();
-                Token paramName = consume(TokenType.IDENTIFIER, "Expected parameter name.");
-                parameters.add(new Parameter(paramType, paramName));
-            } while (match(TokenType.COMMA));
-        }
-
+        List<Parameter> parameters = parameterList();
         consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after parameters.");
 
         if (name.type == TokenType.MAIN && currentFunctionName == null && !insideClass && mainHeader == null) {
@@ -807,109 +659,86 @@ public class Parser {
         return new FunctionDecl(returnType, name, parameters, body);
     }
 
-    private Stmt callStatement() {
-        Token callee = consume(TokenType.IDENTIFIER, "Expected function name.");
-        consume(TokenType.LEFT_PARENTHESIS, "Expected '(' after function name.");
-        CallExpr call = finishCall(callee);
-        consume(TokenType.SEMICOLON, "Expected ';' after function call.");
-        return new CallStatement(call);
+    // <parameterList> -> <parameter> <moreParameters> | (empty)
+    private List<Parameter> parameterList() {
+        List<Parameter> parameters = new ArrayList<>();
+        if (check(TokenType.RIGHT_PARENTHESIS)) {
+            return parameters;
+        }
+        parameters.add(parameter());
+        moreParameters(parameters);
+        return parameters;
     }
 
-    private Stmt conditionalStatement() {
-        List<Branch> branches = new ArrayList<>();
+    // <moreParameters> -> , <parameter> <moreParameters> | (empty)
+    // (the tail recursion is written as a loop)
+    private void moreParameters(List<Parameter> parameters) {
+        while (match(TokenType.COMMA)) {
+            parameters.add(parameter());
+        }
+    }
 
-        if (!check(TokenType.LEFT_PARENTHESIS)) {
-            throw error(peek(), "The first 'on' branch requires a condition.");
+    // <parameter> -> <type> IDENTIFIER
+    private Parameter parameter() {
+        if (!checkType()) {
+            throw error(peek(), "Expected parameter type.");
+        }
+        Token type = type();
+        Token name = consume(TokenType.IDENTIFIER, "Expected parameter name.");
+        return new Parameter(type, name);
+    }
+
+    // <classDeclaration> -> class IDENTIFIER { <classBody> }
+    private Stmt classDeclaration() {
+        consume(TokenType.CLASS, "Expected 'class'.");
+        Token name = consume(TokenType.IDENTIFIER, "Expected class name after 'class'.");
+        consume(TokenType.LEFT_BRACE, "Expected '{' before class body.");
+
+        List<VarDeclaration> fields = new ArrayList<>();
+        List<FunctionDecl> methods = new ArrayList<>();
+
+        boolean outerInsideClass = insideClass;
+        insideClass = true;
+        try {
+            classBody(fields, methods);
+        } finally {
+            insideClass = outerInsideClass;
         }
 
-        Expr condition = parseCondition();
-        List<Stmt> body = block();
-        branches.add(new Branch(condition, body));
+        consume(TokenType.RIGHT_BRACE, "Expected '}' after class body.");
+        return new ClassDecl(name, fields, methods);
+    }
 
-        while (match(TokenType.ON)) {
-            Expr nextCondition = null;
-
-            if (match(TokenType.LEFT_PARENTHESIS)) {
-                if (branches.get(branches.size() - 1).condition == null) {
-                    throw error(previous(), "Cannot add an else-if after an else branch.");
-                }
-                nextCondition = expression();
-                consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after condition.");
+    // <classBody> -> <variableDeclaration> <classBody> | <functionDeclaration> <classBody> | (empty)
+    private void classBody(List<VarDeclaration> fields, List<FunctionDecl> methods) {
+        while (!check(TokenType.RIGHT_BRACE) && !isAtEnd()) {
+            if (checkType()) {
+                fields.add(variableDeclaration());
+            } else if (check(TokenType.FUNC)) {
+                methods.add(functionDeclaration());
             } else {
-                if (branches.get(branches.size() - 1).condition == null) {
-                    throw error(peek(), "Only one else branch is allowed.");
-                }
-            }
-
-            List<Stmt> nextBody = block();
-            branches.add(new Branch(nextCondition, nextBody));
-
-            if (nextCondition == null && check(TokenType.ON)) {
-                throw error(peek(), "An else branch must be the final branch.");
+                throw error(peek(), "Expected field declaration or 'func' method inside class body.");
             }
         }
-
-        return new Conditional(branches);
     }
 
-    private Stmt forStatement() {
-        consume(TokenType.LEFT_PARENTHESIS, "Expected '(' after for.");
+    // ---------- Blocks ----------
 
-        Stmt initializer = null;
-        if (match(TokenType.SEMICOLON)) {
-            initializer = null;
-        } else if (match(TokenType.INT, TokenType.FLOAT, TokenType.BOOL, TokenType.STRING)) {
-            initializer = variableDeclaration(previous());
-        } else {
-            initializer = assignmentStatement(true);
-        }
-
-        Expr condition = null;
-        if (!check(TokenType.SEMICOLON)) {
-            condition = expression();
-        }
-        consume(TokenType.SEMICOLON, "Expected ';' after loop condition.");
-
-        Stmt increment = null;
-        if (!check(TokenType.RIGHT_PARENTHESIS)) {
-            increment = forUpdate();
-        }
-        consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after for clauses.");
-
-        List<Stmt> body = block();
-        return new ForLoop(initializer, condition, increment, body);
-    }
-
-    private Stmt forUpdate() {
-        Token name = consume(TokenType.IDENTIFIER, "Expected a variable in loop update.");
-
-        if (match(TokenType.INCREMENT)) {
-            return new Increment(name, 1);
-        }
-
-        if (match(TokenType.DECREMENT)) {
-            return new Increment(name, -1);
-        }
-
-        if (match(TokenType.ASSIGN)) {
-            Expr value = expression();
-            return new Assignment(name, value);
-        }
-
-        throw error(peek(), "Expected ++, --, or = in loop update.");
-    }
-
-    private Expr parseCondition() {
-        consume(TokenType.LEFT_PARENTHESIS, "Expected '(' before condition.");
-        Expr condition = expression();
-        consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after condition.");
-        return condition;
-    }
-
+    // <block> -> { <statementList> }
     private List<Stmt> block() {
         Token open = consume(TokenType.LEFT_BRACE, "Expected '{' to start block.");
-        List<Stmt> statements = new ArrayList<>();
+        List<Stmt> statements = statementList();
 
+        if (isAtEnd()) {
+            throw error(peek(), "Expected '}' to close the block opened on line " + open.line + ".");
+        }
+        consume(TokenType.RIGHT_BRACE, "Expected '}' after block.");
+        return statements;
+    }
+
+    // <statementList> -> <statement> <statementList> | (empty)     (empty when the next token is '}')
+    private List<Stmt> statementList() {
+        List<Stmt> statements = new ArrayList<>();
         while (!check(TokenType.RIGHT_BRACE) && !isAtEnd() && errors.size() < MAX_ERRORS) {
             int start = current;
             try {
@@ -920,12 +749,339 @@ public class Parser {
                 synchronize(start, false);
             }
         }
-
-        if (isAtEnd()) {
-            throw error(peek(), "Expected '}' to close the block opened on line " + open.line + ".");
-        }
-        consume(TokenType.RIGHT_BRACE, "Expected '}' after block.");
         return statements;
+    }
+
+    // ---------- Input and output ----------
+
+    // <printStatement> -> print ( <expression> ) ;
+    private Stmt printStatement() {
+        consume(TokenType.PRINT, "Expected 'print'.");
+        consume(TokenType.LEFT_PARENTHESIS, "Expected '(' after print.");
+        Expr value = expression();
+        consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after print value.");
+        consume(TokenType.SEMICOLON, "Expected ';' after print statement.");
+        return new PrintStatement(value);
+    }
+
+    // <readStatement> -> read <readTarget> ;
+    private Stmt readStatement() {
+        consume(TokenType.READ, "Expected 'read'.");
+        Token name = readTarget();
+        consume(TokenType.SEMICOLON, "Expected ';' after 'read' statement.");
+        return new ReadStatement(name);
+    }
+
+    // <readTarget> -> ( IDENTIFIER ) | IDENTIFIER
+    private Token readTarget() {
+        if (match(TokenType.LEFT_PARENTHESIS)) {
+            Token name = consume(TokenType.IDENTIFIER, "Expected variable name in 'read' statement.");
+            consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after variable name.");
+            return name;
+        }
+        return consume(TokenType.IDENTIFIER, "Expected variable name in 'read' statement.");
+    }
+
+    // ---------- Condition ----------
+
+    // <conditionalStatement> -> on ( <expression> ) <block> <elseBranches>
+    private Stmt conditionalStatement() {
+        consume(TokenType.ON, "Expected 'on'.");
+        if (!check(TokenType.LEFT_PARENTHESIS)) {
+            throw error(peek(), "The first 'on' branch requires a condition.");
+        }
+        consume(TokenType.LEFT_PARENTHESIS, "Expected '(' before condition.");
+        Expr condition = expression();
+        consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after condition.");
+
+        List<Branch> branches = new ArrayList<>();
+        branches.add(new Branch(condition, block()));
+        elseBranches(branches);
+        return new Conditional(branches);
+    }
+
+    // <elseBranches> -> on <elseBranch> | (empty)
+    // An 'on' right after a branch always continues the same statement (like the dangling else).
+    private void elseBranches(List<Branch> branches) {
+        if (match(TokenType.ON)) {
+            elseBranch(branches);
+        }
+    }
+
+    // <elseBranch> -> ( <expression> ) <block> <elseBranches> | <block>
+    // With a condition it is an else-if; without one it is the else, which must come last.
+    private void elseBranch(List<Branch> branches) {
+        if (match(TokenType.LEFT_PARENTHESIS)) {
+            Expr condition = expression();
+            consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after condition.");
+            branches.add(new Branch(condition, block()));
+            elseBranches(branches);
+            return;
+        }
+        branches.add(new Branch(null, block()));
+        if (check(TokenType.ON)) {
+            throw error(peek(), "An else branch must be the final branch.");
+        }
+    }
+
+    // ---------- Iteration ----------
+
+    // <forStatement> -> for ( <forInit> <forCondition> ; <forUpdate> ) <block>
+    private Stmt forStatement() {
+        consume(TokenType.FOR, "Expected 'for'.");
+        consume(TokenType.LEFT_PARENTHESIS, "Expected '(' after for.");
+        Stmt initializer = forInit();
+        Expr condition = forCondition();
+        consume(TokenType.SEMICOLON, "Expected ';' after loop condition.");
+        Stmt update = forUpdate();
+        consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after for clauses.");
+
+        List<Stmt> body = block();
+        return new ForLoop(initializer, condition, update, body);
+    }
+
+    // <forInit> -> <variableDeclaration> | IDENTIFIER <assignmentRest> | ;
+    private Stmt forInit() {
+        if (match(TokenType.SEMICOLON)) {
+            return null;
+        }
+        if (checkType()) {
+            return variableDeclaration();
+        }
+        Token name = consume(TokenType.IDENTIFIER, "Expected a variable name.");
+        return assignmentRest(name);
+    }
+
+    // <forCondition> -> <expression> | (empty)
+    private Expr forCondition() {
+        return check(TokenType.SEMICOLON) ? null : expression();
+    }
+
+    // <forUpdate> -> IDENTIFIER <updateRest> | (empty)
+    private Stmt forUpdate() {
+        if (check(TokenType.RIGHT_PARENTHESIS)) {
+            return null;
+        }
+        Token name = consume(TokenType.IDENTIFIER, "Expected a variable in loop update.");
+        return updateRest(name);
+    }
+
+    // <updateRest> -> ++ | -- | = <expression>
+    private Stmt updateRest(Token name) {
+        if (match(TokenType.INCREMENT)) {
+            return new Increment(name, 1);
+        }
+        if (match(TokenType.DECREMENT)) {
+            return new Increment(name, -1);
+        }
+        if (match(TokenType.ASSIGN)) {
+            return new Assignment(name, expression());
+        }
+        throw error(peek(), "Expected ++, --, or = in loop update.");
+    }
+
+    // <loopControl> -> stop ; | skip ;
+    private Stmt loopControl() {
+        Token keyword = advance();
+        consume(TokenType.SEMICOLON, "Expected ';' after " + keyword.lexeme + ".");
+        return new LoopControl(keyword, keyword.type == TokenType.STOP);
+    }
+
+    // <returnStatement> -> return <returnValue> ;   -- checked against the enclosing function's return type
+    private Stmt returnStatement() {
+        Token keyword = consume(TokenType.RETURN, "Expected 'return'.");
+        Expr value = returnValue();
+        consume(TokenType.SEMICOLON, "Expected ';' after return statement.");
+
+        // The statement itself is well-formed, so these are reported without stopping the parse
+        if (currentFunctionName == null) {
+            report(errorAt(keyword, "'return' can only be used inside a function."));
+        } else {
+            String function = "'" + currentFunctionName.lexeme + "'";
+            if (currentReturnType != null && currentReturnType.type == TokenType.VOID && value != null) {
+                report(errorAt(keyword, "Function " + function + " is void, so it cannot return a value."));
+            }
+            if (currentReturnType != null && currentReturnType.type != TokenType.VOID && value == null) {
+                String type = currentReturnType.lexeme;
+                String article = "aeiou".indexOf(type.charAt(0)) >= 0 ? "an " : "a ";
+                report(errorAt(keyword, "Function " + function + " must return " + article + type + " value."));
+            }
+        }
+        return new ReturnStatement(keyword, value);
+    }
+
+    // <returnValue> -> <expression> | (empty)
+    private Expr returnValue() {
+        return check(TokenType.SEMICOLON) ? null : expression();
+    }
+
+    // ---------- CLAMPZ statements ----------
+
+    // <snapshotStatement> -> snapshot ( IDENTIFIER , STRING_LITERAL ) ;
+    private Stmt snapshotStatement() {
+        consume(TokenType.SNAPSHOT, "Expected 'snapshot'.");
+        consume(TokenType.LEFT_PARENTHESIS, "Expected '(' after 'snapshot'.");
+        Token target = consume(TokenType.IDENTIFIER, "Expected variable or object name in 'snapshot'.");
+        consume(TokenType.COMMA, "Expected ',' after target variable.");
+        Token label = consume(TokenType.STRING_LITERAL, "Expected string label in 'snapshot'.");
+        consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after snapshot label.");
+        consume(TokenType.SEMICOLON, "Expected ';' after snapshot statement.");
+        return new SnapshotStatement(target, label);
+    }
+
+    // <createStatement> -> create ( IDENTIFIER , IDENTIFIER ) ;
+    private Stmt createStatement() {
+        consume(TokenType.CREATE, "Expected 'create'.");
+        consume(TokenType.LEFT_PARENTHESIS, "Expected '(' after 'create'.");
+        Token className = consume(TokenType.IDENTIFIER, "Expected class name in 'create'.");
+        consume(TokenType.COMMA, "Expected ',' between class name and instance name.");
+        Token instanceName = consume(TokenType.IDENTIFIER, "Expected instance name in 'create'.");
+        consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after 'create' arguments.");
+        consume(TokenType.SEMICOLON, "Expected ';' after 'create' statement.");
+        return new CreateStatement(className, instanceName);
+    }
+
+    // <persistStatement> -> persist ( IDENTIFIER ) ;
+    private Stmt persistStatement() {
+        consume(TokenType.PERSIST, "Expected 'persist'.");
+        consume(TokenType.LEFT_PARENTHESIS, "Expected '(' after 'persist'.");
+        Token target = consume(TokenType.IDENTIFIER, "Expected variable or instance name in 'persist'.");
+        consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after persisted target.");
+        consume(TokenType.SEMICOLON, "Expected ';' after 'persist' statement.");
+        return new PersistStatement(target);
+    }
+
+    // <destroyStatement> -> destroy ( <destroyTarget> ) ;
+    private Stmt destroyStatement() {
+        consume(TokenType.DESTROY, "Expected 'destroy'.");
+        consume(TokenType.LEFT_PARENTHESIS, "Expected '(' after 'destroy'.");
+        Token target = destroyTarget();
+        consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after 'destroy' arguments.");
+        consume(TokenType.SEMICOLON, "Expected ';' after 'destroy' statement.");
+        return new DestroyStatement(target);
+    }
+
+    // <destroyTarget> -> IDENTIFIER | (empty)      (empty destroys everything)
+    private Token destroyTarget() {
+        if (check(TokenType.RIGHT_PARENTHESIS)) {
+            return null;
+        }
+        return consume(TokenType.IDENTIFIER, "Expected instance or class name in 'destroy'.");
+    }
+
+    // <undoStatement> -> undo ( IDENTIFIER ) ;
+    private Stmt undoStatement() {
+        consume(TokenType.UNDO, "Expected 'undo'.");
+        consume(TokenType.LEFT_PARENTHESIS, "Expected '(' after 'undo'.");
+        Token target = consume(TokenType.IDENTIFIER, "Expected variable or object name in 'undo'.");
+        consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after undo target.");
+        consume(TokenType.SEMICOLON, "Expected ';' after undo statement.");
+        return new UndoStatement(target);
+    }
+
+    // <swapStatement> -> swap <swapPair> ;
+    private Stmt swapStatement() {
+        consume(TokenType.SWAP, "Expected 'swap'.");
+        Token[] pair = swapPair();
+        consume(TokenType.SEMICOLON, "Expected ';' after swap statement.");
+        return new SwapStatement(pair[0], pair[1]);
+    }
+
+    // <swapPair> -> ( IDENTIFIER , IDENTIFIER ) | IDENTIFIER , IDENTIFIER
+    private Token[] swapPair() {
+        boolean hasParen = match(TokenType.LEFT_PARENTHESIS);
+        Token first = consume(TokenType.IDENTIFIER, "Expected first variable name in 'swap'.");
+        consume(TokenType.COMMA, "Expected ',' between variables in 'swap'.");
+        Token second = consume(TokenType.IDENTIFIER, "Expected second variable name in 'swap'.");
+        if (hasParen) {
+            consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after swap variables.");
+        }
+        return new Token[] {first, second};
+    }
+
+    // <watchStatement> -> watch <watchTarget> <block>
+    private Stmt watchStatement() {
+        consume(TokenType.WATCH, "Expected 'watch'.");
+        Token target = watchTarget();
+        List<Stmt> body = block();
+        return new WatchStatement(target, body);
+    }
+
+    // <watchTarget> -> ( IDENTIFIER ) | IDENTIFIER
+    private Token watchTarget() {
+        if (match(TokenType.LEFT_PARENTHESIS)) {
+            Token target = consume(TokenType.IDENTIFIER, "Expected variable name to watch.");
+            consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after watched variable.");
+            return target;
+        }
+        return consume(TokenType.IDENTIFIER, "Expected variable name to watch.");
+    }
+
+    // ---------- Assignment, calls and member access (all start with a name) ----------
+
+    // <identifierStatement> -> IDENTIFIER <identifierRest>
+    private Stmt identifierStatement() {
+        Token name = consume(TokenType.IDENTIFIER, "Expected a variable name.");
+        return identifierRest(name);
+    }
+
+    // <identifierRest> -> <assignmentRest> | ( <arguments> ) ; | . IDENTIFIER <memberRest>
+    private Stmt identifierRest(Token name) {
+        if (match(TokenType.LEFT_PARENTHESIS)) {
+            List<Expr> arguments = arguments();
+            consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after arguments.");
+            consume(TokenType.SEMICOLON, "Expected ';' after function call.");
+            return new CallStatement(new CallExpr(name, arguments));
+        }
+        if (match(TokenType.DOT)) {
+            Token member = consume(TokenType.IDENTIFIER, "Expected field or method name after '.'.");
+            return memberRest(new Variable(name), member);
+        }
+        return assignmentRest(name);
+    }
+
+    // <assignmentRest> -> = <expression> ; | ++ ; | -- ;
+    private Stmt assignmentRest(Token name) {
+        if (match(TokenType.INCREMENT)) {
+            consume(TokenType.SEMICOLON, "Expected ';' after increment.");
+            return new Increment(name, 1);
+        }
+        if (match(TokenType.DECREMENT)) {
+            consume(TokenType.SEMICOLON, "Expected ';' after decrement.");
+            return new Increment(name, -1);
+        }
+        consume(TokenType.ASSIGN, "Expected '=' after variable name.");
+        Expr value = expression();
+        consume(TokenType.SEMICOLON, "Expected ';' after assignment.");
+        return new Assignment(name, value);
+    }
+
+    // <memberRest> -> . IDENTIFIER <memberRest> | ( <arguments> ) <methodCallRest> | = <expression> ;
+    // 'object' is everything before the member just read: obj.a.b = 1;  obj.move(2);
+    private Stmt memberRest(Expr object, Token member) {
+        if (match(TokenType.DOT)) {
+            Token next = consume(TokenType.IDENTIFIER, "Expected field or method name after '.'.");
+            return memberRest(new GetExpr(object, member), next);
+        }
+        if (match(TokenType.LEFT_PARENTHESIS)) {
+            List<Expr> arguments = arguments();
+            consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after arguments.");
+            return methodCallRest(new MethodCallExpr(object, member, arguments));
+        }
+        consume(TokenType.ASSIGN, "Expected '=' after object field.");
+        Expr value = expression();
+        consume(TokenType.SEMICOLON, "Expected ';' after field assignment.");
+        return new FieldAssignment(object, member, value);
+    }
+
+    // <methodCallRest> -> ; | . IDENTIFIER <memberRest>
+    private Stmt methodCallRest(MethodCallExpr call) {
+        if (match(TokenType.DOT)) {
+            Token next = consume(TokenType.IDENTIFIER, "Expected field or method name after '.'.");
+            return memberRest(call, next);
+        }
+        consume(TokenType.SEMICOLON, "Expected ';' after method call.");
+        return new MethodCallStatement(call);
     }
 
     // =========================================================================
@@ -1030,6 +1186,8 @@ public class Parser {
         return primary();
     }
 
+    // <primary> -> BOOL_LITERAL | INTEGER | FLOAT_LITERAL | STRING_LITERAL | ( <expression> )
+    //            | IDENTIFIER <callSuffix> <memberAccess>
     private Expr primary() {
         if (match(TokenType.BOOL_LITERAL,
                 TokenType.INTEGER, TokenType.FLOAT_LITERAL, TokenType.STRING_LITERAL)) {
@@ -1043,39 +1201,58 @@ public class Parser {
         }
 
         if (match(TokenType.IDENTIFIER)) {
-            Token name = previous();
-            Expr expr = match(TokenType.LEFT_PARENTHESIS) ? finishCall(name) : new Variable(name);
-
-            while (match(TokenType.DOT)) {
-                Token member = consume(TokenType.IDENTIFIER, "Expected field or method name after '.'.");
-                if (match(TokenType.LEFT_PARENTHESIS)) {
-                    CallExpr call = finishCall(member);
-                    expr = new MethodCallExpr(expr, member, call.arguments);
-                } else {
-                    expr = new GetExpr(expr, member);
-                }
-            }
-
-            return expr;
+            return memberAccess(callSuffix(previous()));
         }
 
         throw error(peek(), "Expected an expression.");
     }
 
-    private CallExpr finishCall(Token callee) {
-        List<Expr> arguments = new ArrayList<>();
-
-        if (!check(TokenType.RIGHT_PARENTHESIS)) {
-            do {
-                arguments.add(expression());
-            } while (match(TokenType.COMMA));
+    // <callSuffix> -> ( <arguments> ) | (empty)
+    // name(...) is a call; a name on its own is a variable
+    private Expr callSuffix(Token name) {
+        if (!match(TokenType.LEFT_PARENTHESIS)) {
+            return new Variable(name);
         }
-
+        List<Expr> arguments = arguments();
         consume(TokenType.RIGHT_PARENTHESIS, "Expected ')' after arguments.");
-        return new CallExpr(callee, arguments);
+        return new CallExpr(name, arguments);
     }
+
+    // <memberAccess> -> . IDENTIFIER <callSuffix> <memberAccess> | (empty)
+    // obj.field, obj.method(...), and chains of them
+    private Expr memberAccess(Expr object) {
+        if (!match(TokenType.DOT)) {
+            return object;
+        }
+        Token member = consume(TokenType.IDENTIFIER, "Expected field or method name after '.'.");
+        Expr suffix = callSuffix(member);
+        Expr expr = suffix instanceof CallExpr call
+            ? new MethodCallExpr(object, member, call.arguments)
+            : new GetExpr(object, member);
+        return memberAccess(expr);
+    }
+
+    // <arguments> -> <expression> <moreArguments> | (empty)      (empty when the next token is ')')
+    private List<Expr> arguments() {
+        List<Expr> arguments = new ArrayList<>();
+        if (check(TokenType.RIGHT_PARENTHESIS)) {
+            return arguments;
+        }
+        arguments.add(expression());
+        moreArguments(arguments);
+        return arguments;
+    }
+
+    // <moreArguments> -> , <expression> <moreArguments> | (empty)
+    // (the tail recursion is written as a loop)
+    private void moreArguments(List<Expr> arguments) {
+        while (match(TokenType.COMMA)) {
+            arguments.add(expression());
+        }
+    }
+
     // =========================================================================
-    // 5. TOKEN NAVIGATION & ERROR HELPERS
+    // 5. READING TOKENS & ERROR HELPERS
     // =========================================================================
 
     private boolean match(TokenType... types) {
@@ -1111,19 +1288,20 @@ public class Parser {
         return peek().type == type;
     }
 
-    private boolean matchType() {
-        return match(TokenType.INT, TokenType.FLOAT, TokenType.BOOL, TokenType.STRING, TokenType.CACHE);
+    // Is the next token one of the variable types?
+    private boolean checkType() {
+        return check(TokenType.INT) || check(TokenType.FLOAT) || check(TokenType.BOOL)
+            || check(TokenType.STRING) || check(TokenType.CACHE);
     }
 
-    private boolean checkNext(TokenType type) {
-        if (current + 1 >= tokens.size())
-            return false;
-        return tokens.get(current + 1).type == type;
-    }
-
+    // Move past the current token (the parser has matched it)
     private Token advance() {
-        if (!isAtEnd())
+        if (!isAtEnd()) {
+            if (trace != null) {
+                recordStep(current);
+            }
             current++;
+        }
         return previous();
     }
 
@@ -1131,12 +1309,26 @@ public class Parser {
         return peek().type == TokenType.EOF;
     }
 
+    // The lookahead token: the parser only ever looks one token ahead
     private Token peek() {
-        return tokens.get(current);
+        return at(current);
     }
 
     private Token previous() {
         return tokens.get(current - 1);
+    }
+
+    // Token number i of the input. Rows are read from the symbol table one at a time,
+    // the first time the parser needs them.
+    private Token at(int i) {
+        while (tokens.size() <= i) {
+            if (!tokens.isEmpty() && tokens.get(tokens.size() - 1).type == TokenType.EOF) {
+                return tokens.get(tokens.size() - 1);
+            }
+            tokens.add(input.nextToken());
+            rows.add(input.row());
+        }
+        return tokens.get(i);
     }
 
     // Error pointing at a token: says what was expected and what was actually there
@@ -1174,6 +1366,34 @@ public class Parser {
             }
         }
         errors.add(error);
+    }
+
+    // ---------- Parse trace ----------
+
+    // Methods that read tokens but are not grammar rules
+    private static final Set<String> HELPERS = Set.of(
+        "advance", "match", "consume", "check", "checkType", "peek", "previous", "at", "isAtEnd", "recordStep");
+
+    // Note which rule matched token number 'index': the innermost grammar-rule method on the call
+    // stack. The number of rule methods on the stack is how deep the recursive descent is.
+    private void recordStep(int index) {
+        if (trace.size() >= MAX_TRACE) {
+            traceTruncated = true;
+            return;
+        }
+        List<String> active = StackWalker.getInstance().walk(frames -> frames
+            .filter(f -> f.getClassName().equals(Parser.class.getName()))
+            .map(StackWalker.StackFrame::getMethodName)
+            .filter(name -> !HELPERS.contains(name) && !name.startsWith("lambda$"))
+            .toList());
+        String method = active.isEmpty() ? "parse" : active.get(0);
+        String rule = switch (method) {
+            case "parse" -> "program";
+            case "synchronize" -> "error recovery: skipped";
+            default -> method;
+        };
+        trace.add(new TraceStep(trace.size() + 1, rows.get(index), tokens.get(index), rule,
+            Math.max(0, active.size() - 1)));
     }
 
     // ---------- Error recovery (panic mode) ----------
@@ -1281,23 +1501,6 @@ public class Parser {
             }
         }
         return d[a.length()][b.length()];
-    }
-
-    private boolean KeywordNoise(TokenType keywordType, String shorthand, String noiseWord) {
-        if (match(keywordType)) {
-            if (!isAtEnd() && peek().type == TokenType.IDENTIFIER && peek().lexeme.equals(noiseWord)) {
-                advance(); // skip optional noise word if lexer didn't already strip it
-            }
-            return true;
-        }
-        if (!isAtEnd() && peek().type == TokenType.IDENTIFIER && peek().lexeme.equals(shorthand)) {
-            advance(); // consume shorthand (e.g., 'lim' or 'snap')
-            if (!isAtEnd() && peek().type == TokenType.IDENTIFIER && peek().lexeme.equals(noiseWord)) {
-                advance(); // skip optional noise word (e.g., 'it' or 'shot')
-            }
-            return true;
-        }
-        return false;
     }
 
 }
