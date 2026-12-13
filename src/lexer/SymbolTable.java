@@ -65,6 +65,47 @@ public final class SymbolTable {
         return file;
     }
 
+    // The parser's input: the symbol table read back one row (one token) at a time
+    public static Reader reader(List<Token> tokens) {
+        return new Reader(tokens);
+    }
+
+    public static final class Reader {
+        private final List<Token> rows;
+        private int next = 0;
+        private int row = 0;
+
+        private Reader(List<Token> rows) {
+            this.rows = rows;
+        }
+
+        // The next row the parser uses. Comments, noise words and invalid tokens are skipped:
+        // they are in the table, but carry no meaning for the grammar. At the end of the
+        // table this keeps returning the EOF token.
+        public Token nextToken() {
+            while (next < rows.size()) {
+                Token token = rows.get(next);
+                if (token.type == TokenType.EOF) {
+                    row = 0;
+                    return token;
+                }
+                next++;
+                if (!token.type.isIgnoredByParser() && token.type != TokenType.INVALID) {
+                    row = next;
+                    return token;
+                }
+            }
+            row = 0;
+            int line = rows.isEmpty() ? 1 : rows.get(rows.size() - 1).line;
+            return new Token(TokenType.EOF, "", line);
+        }
+
+        // The table row (the "No." column) of the token last returned; 0 for the end of the file
+        public int row() {
+            return row;
+        }
+    }
+
     // Keep multi-line comments and strings on one row of the table:
     // line breaks and tabs become spaces, and long lexemes are shortened
     private static String display(String lexeme) {
