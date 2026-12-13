@@ -1,0 +1,52 @@
+// =========================================================
+// SAMPLE 1: Runs fully with Run (F6)
+// Uses only what the interpreter supports today
+// =========================================================
+
+// Global variables (declarations are allowed outside main)
+int score = 0;
+float bonusRate = 1.5;
+bool isBossLevel = false;
+string player = "Ace";
+
+// Clamped variable: always stays between 0 and 100
+int health limit (0, 100) = 80;
+
+// Every program starts here
+int main() {
+    print("Player: " + player);
+    print("Starting health: " + health);
+
+    // Loop with skip and stop
+    for (int round = 1; round <= 10; round++) {
+        on (round == 3) {
+            skip;
+        }
+        on (round == 8) {
+            stop;
+        }
+        score = score + round * 10;
+        print("Round " + round + " -> score = " + score);
+    }
+
+    // Chained conditionals (on / on / on)
+    on (score >= 250 && !isBossLevel) {
+        print("Rank: Gold");
+    } on (score >= 150) {
+        print("Rank: Silver");
+    } on {
+        print("Rank: Bronze");
+    }
+
+    // Arithmetic with floats and modulo
+    float finalScore = score * bonusRate;
+    print("Final score with bonus: " + finalScore);
+    print("Score is even: " + (score % 2 == 0));
+
+    // Increment and decrement
+    int lives = 3;
+    lives++;
+    lives--;
+    lives++;
+    print("Lives left: " + lives);
+}

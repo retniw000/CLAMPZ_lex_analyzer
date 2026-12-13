@@ -1,7 +1,9 @@
+import diagnostics.ClampzError;
+import interpreter.Interpreter;
 import lexer.Lexer;
-import lexer.SymbolTable;
-import lexer.TokenType;
 import lexer.Token;
+import lexer.TokenType;
+import parser.Parser;
 
 import javax.swing.*;
 import javax.swing.border.AbstractBorder;
@@ -14,6 +16,10 @@ import javax.swing.plaf.basic.BasicSplitPaneUI;
 import javax.swing.table.DefaultTableCellRenderer;
 import javax.swing.table.DefaultTableModel;
 import javax.swing.text.*;
+import javax.swing.tree.DefaultMutableTreeNode;
+import javax.swing.tree.DefaultTreeCellRenderer;
+import javax.swing.tree.DefaultTreeModel;
+import javax.swing.tree.TreePath;
 import javax.swing.undo.UndoManager;
 import java.awt.*;
 import java.awt.datatransfer.Clipboard;
@@ -22,11 +28,16 @@ import java.awt.datatransfer.UnsupportedFlavorException;
 import java.awt.event.*;
 import java.awt.font.TextAttribute;
 import java.awt.geom.Rectangle2D;
+import java.awt.image.BaseMultiResolutionImage;
+import java.awt.image.BufferedImage;
+import javax.imageio.ImageIO;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.PrintStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -40,7 +51,10 @@ import java.util.prefs.Preferences;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+// Simple desktop editor for running the CLAMPZ lexer and parser on a program
 public class ClampzIDE extends JFrame {
+
+    // ---------- Themes ----------
 
     private record Theme(
         boolean dark,
@@ -51,6 +65,7 @@ public class ClampzIDE extends JFrame {
         Color type, Color keyword, Color literal, Color string, Color comment
     ) { }
 
+    // Light is warm paper and ink; dark is the same palette after sundown
     private static final Theme LIGHT = new Theme(false,
         hex(0xE8E4DA), hex(0xFBF9F4), hex(0xF2EFE7), hex(0xD4CEC0),
         hex(0x26231E), hex(0x7C7568), hex(0xB8432A), hex(0xFFF8F0),
@@ -80,10 +95,13 @@ public class ClampzIDE extends JFrame {
 
     private Theme theme = PREFS.getBoolean("darkMode", false) ? DARK : LIGHT;
 
+    // ---------- Fonts and constants ----------
+
     private static final Font CODE_FONT = new Font(
         firstInstalled("JetBrains Mono", "Cascadia Code", "Consolas", Font.MONOSPACED), Font.PLAIN, 15);
     private static final Font UI_FONT = new Font(
         firstInstalled("Segoe UI", "Inter", Font.DIALOG), Font.PLAIN, 13);
+    // Small spaced-out capitals for tabs and column headings
     private static final Font LABEL_FONT = UI_FONT.deriveFont(Font.BOLD, 11f)
         .deriveFont(Map.of(TextAttribute.TRACKING, 0.08f));
 
@@ -98,19 +116,140 @@ public class ClampzIDE extends JFrame {
         return families[families.length - 1];
     }
 
+    // ---------- Logo ----------
+
+    // The CLAMPZ logo with its white background made transparent and blank margins trimmed; null if missing
+    private static final BufferedImage LOGO = loadLogo();
+
+    private static BufferedImage loadLogo() {
+        try {
+            BufferedImage raw = null;
+            java.net.URL url = ClampzIDE.class.getResource("/clampz-logo.png");
+            if (url != null) {
+                raw = ImageIO.read(url);
+            } else {
+                for (Path p : List.of(Path.of("src", "clampz-logo.png"), Path.of("clampz-logo.png"))) {
+                    if (Files.exists(p)) {
+                        raw = ImageIO.read(p.toFile());
+                        break;
+                    }
+                }
+            }
+            return raw == null ? null : trim(knockOutWhite(raw));
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    // Turns white into transparency, keeping the soft anti-aliased edges of the red letters
+    private static BufferedImage knockOutWhite(BufferedImage src) {
+        BufferedImage out = new BufferedImage(src.getWidth(), src.getHeight(), BufferedImage.TYPE_INT_ARGB);
+        for (int y = 0; y < src.getHeight(); y++) {
+            for (int x = 0; x < src.getWidth(); x++) {
+                int argb = src.getRGB(x, y);
+                int r = (argb >> 16) & 0xFF, g = (argb >> 8) & 0xFF, b = argb & 0xFF;
+                // How far the pixel is from white decides how opaque it stays
+                int alpha = 255 - Math.min(r, Math.min(g, b));
+                alpha = alpha * ((argb >>> 24) & 0xFF) / 255;
+                if (alpha < 8) {
+                    out.setRGB(x, y, 0);
+                    continue;
+                }
+                double a = alpha / 255.0;
+                int nr = clamp((int) Math.round((r - 255 * (1 - a)) / a));
+                int ng = clamp((int) Math.round((g - 255 * (1 - a)) / a));
+                int nb = clamp((int) Math.round((b - 255 * (1 - a)) / a));
+                out.setRGB(x, y, (alpha << 24) | (nr << 16) | (ng << 8) | nb);
+            }
+        }
+        return out;
+    }
+
+    private static int clamp(int v) {
+        return Math.max(0, Math.min(255, v));
+    }
+
+    // Crops to the red lettering, ignoring stray specks in the corners
+    private static BufferedImage trim(BufferedImage img) {
+        int minX = img.getWidth(), minY = img.getHeight(), maxX = -1, maxY = -1;
+        for (int y = 0; y < img.getHeight(); y++) {
+            for (int x = 0; x < img.getWidth(); x++) {
+                int argb = img.getRGB(x, y);
+                int r = (argb >> 16) & 0xFF, g = (argb >> 8) & 0xFF;
+                if ((argb >>> 24) > 60 && r - g > 80) {
+                    minX = Math.min(minX, x);
+                    minY = Math.min(minY, y);
+                    maxX = Math.max(maxX, x);
+                    maxY = Math.max(maxY, y);
+                }
+            }
+        }
+        if (maxX < 0) {
+            return img;
+        }
+        int pad = 4;
+        minX = Math.max(0, minX - pad);
+        minY = Math.max(0, minY - pad);
+        maxX = Math.min(img.getWidth() - 1, maxX + pad);
+        maxY = Math.min(img.getHeight() - 1, maxY + pad);
+        return img.getSubimage(minX, minY, maxX - minX + 1, maxY - minY + 1);
+    }
+
+    // Smooth downscale in halving steps, which looks far better than one big jump
+    private static BufferedImage scale(BufferedImage src, int width, int height) {
+        BufferedImage current = src;
+        int w = src.getWidth(), h = src.getHeight();
+        do {
+            w = Math.max(width, w / 2);
+            h = Math.max(height, h / 2);
+            BufferedImage next = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
+            Graphics2D g = next.createGraphics();
+            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+            g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+            g.drawImage(current, 0, 0, w, h, null);
+            g.dispose();
+            current = next;
+        } while (w != width || h != height);
+        return current;
+    }
+
+    // Logo at a given on-screen height, with sharper copies for scaled (high-DPI) displays
+    private static Image logoAtHeight(int height) {
+        List<Image> variants = new ArrayList<>();
+        for (double factor : new double[] {1, 1.25, 1.5, 2, 2.5, 3}) {
+            int h = (int) Math.round(height * factor);
+            int w = (int) Math.round((double) LOGO.getWidth() * h / LOGO.getHeight());
+            variants.add(scale(LOGO, w, h));
+        }
+        return new BaseMultiResolutionImage(variants.toArray(new Image[0]));
+    }
+
+    // The wide logo centred on a square canvas, for the window and taskbar icon
+    private static BufferedImage squareIcon(int size) {
+        int w = size;
+        int h = Math.max(1, (int) Math.round((double) LOGO.getHeight() * size / LOGO.getWidth()));
+        BufferedImage icon = new BufferedImage(size, size, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = icon.createGraphics();
+        g.drawImage(scale(LOGO, w, h), 0, (size - h) / 2, null);
+        g.dispose();
+        return icon;
+    }
+
     private static final int MAX_OUTPUT_LINES = 5000;
 
     private static final String EXAMPLE =
         "// sum 1..5, skipping 3\n\n" +
         "int total = 0;\n\n" +
-        "for (int i = 1; i <= 5; i++) {\n" +
-        "    on (i == 3) {\n" +
-        "        skip;\n" +
-        "    }\n" +
-        "    total = total + i;\n" +
-        "    print(\"i = \" + i);\n" +
-        "}\n\n" +
-        "print(\"total = \" + total);\n";
+        "int main() {\n" +
+        "    for (int i = 1; i <= 5; i++) {\n" +
+        "        on (i == 3) {\n" +
+        "            skip;\n" +
+        "        }\n" +
+        "        total = total + i;\n" +
+        "        print(\"i = \" + i);\n" +
+        "    }\n\n" +
+        "    print(\"total = \" + total);\n" +
+        "}\n";
 
     private enum OutKind { NORMAL, ERROR, MUTED }
 
@@ -118,12 +257,16 @@ public class ClampzIDE extends JFrame {
 
     private record OutLine(String text, OutKind kind) { }
 
+    // ---------- Components ----------
+
     private final JTextPane editor = new JTextPane() {
+        // Disable line wrapping so long lines scroll horizontally
         @Override
         public boolean getScrollableTracksViewportWidth() {
             return getUI().getPreferredSize(this).width <= getParent().getSize().width;
         }
 
+        // Paint the background ourselves so the caret's line can be highlighted
         @Override
         protected void paintComponent(Graphics g) {
             g.setColor(theme.surface());
@@ -144,23 +287,28 @@ public class ClampzIDE extends JFrame {
     private final JTextPane output = new JTextPane();
     private final List<OutLine> outputLines = new ArrayList<>();
     private final DefaultTableModel tokenModel =
-        new DefaultTableModel(new Object[] {"Line", "Lexeme", "Token", "Category"}, 0) {
+        new DefaultTableModel(new Object[] {"Line", "Lexeme", "Token", "Category", "Remarks"}, 0) {
             @Override
             public boolean isCellEditable(int row, int column) {
                 return false;
             }
         };
     private final JTable tokenTable = new JTable(tokenModel);
+    private final DefaultTreeModel astModel = new DefaultTreeModel(new DefaultMutableTreeNode("Program"));
+    private final JTree astTree = new JTree(astModel);
+    private int astStatements;
     private final List<JScrollPane> scrollPanes = new ArrayList<>();
 
     private final CardLayout resultCards = new CardLayout();
     private final JPanel resultBody = themedPanel(resultCards, Theme::surface);
     private final FlatButton outputTab = new FlatButton("OUTPUT", null, Kind.TAB);
     private final FlatButton tokensTab = new FlatButton("TOKENS", null, Kind.TAB);
+    private final FlatButton astTab = new FlatButton("AST", null, Kind.TAB);
 
     private final JLabel fileLabel = themedLabel("", Theme::text);
     private final JLabel pathLabel = themedLabel("", Theme::muted);
     private final JLabel modeTag = new JLabel() {
+        // Inverted block naming the editor's state, like a vim mode line
         @Override
         public Color getBackground() {
             return theme == null ? super.getBackground() : statusColor(theme);
@@ -174,6 +322,7 @@ public class ClampzIDE extends JFrame {
     private final JLabel status = themedLabel(" ", Theme::text);
     private final JLabel caretLabel = themedLabel("Ln 1, Col 1", Theme::muted);
     private final FlatButton runButton = new FlatButton("Analyze", "F5", Kind.PRIMARY);
+    private final FlatButton interpretButton = new FlatButton("Run", "F6", Kind.MENU);
     private final FlatButton stopButton = new FlatButton("Stop", null, Kind.MENU);
     private final FlatButton themeButton = new FlatButton("Dark", null, Kind.MENU);
     private final UndoManager undo = new UndoManager();
@@ -181,6 +330,7 @@ public class ClampzIDE extends JFrame {
     private Path currentFile;
     // Tokens from the last analysis, kept for Save Tokens; null when the table is empty
     private List<Token> lastTokens;
+    private DefaultMutableTreeNode lastAst;
     private String lastSourceName;
     private boolean dirty;
     private int errorLine = -1;
@@ -206,6 +356,9 @@ public class ClampzIDE extends JFrame {
     private ClampzIDE() {
         setDefaultCloseOperation(DO_NOTHING_ON_CLOSE);
         setSize(1040, 740);
+        if (LOGO != null) {
+            setIconImages(List.of(squareIcon(16), squareIcon(32), squareIcon(48), squareIcon(64)));
+        }
         setMinimumSize(new Dimension(640, 420));
         setLocationRelativeTo(null);
 
@@ -239,8 +392,11 @@ public class ClampzIDE extends JFrame {
             currentFile = null;
             setDirty(false);
         }
-        setStatus("Ctrl+Enter or F5 runs the lexer.", StatusKind.MUTED);
+        clearTokens();
+        setStatus("F5 runs the lexer and parser; F6 also runs the interpreter.", StatusKind.MUTED);
     }
+
+    // ---------- Layout ----------
 
     private JComponent buildHeader() {
         JPanel header = themedPanel(new BorderLayout(), Theme::bg);
@@ -250,6 +406,11 @@ public class ClampzIDE extends JFrame {
         JPanel left = row(Theme::bg);
         JLabel brand = themedLabel("clampz", Theme::accent);
         brand.setFont(CODE_FONT.deriveFont(Font.BOLD, 15f));
+        if (LOGO != null) {
+            brand.setText(null);
+            brand.setIcon(new ImageIcon(logoAtHeight(34)));
+            brand.setToolTipText("CLAMPZ");
+        }
         left.add(brand);
         left.add(Box.createHorizontalStrut(10));
         left.add(new VerticalRule());
@@ -273,9 +434,12 @@ public class ClampzIDE extends JFrame {
         stopButton.setEnabled(false);
         stopButton.addActionListener(e -> stopRequested = true);
         right.add(stopButton);
+        interpretButton.setToolTipText("Parse, then run the program with the interpreter (F6)");
+        interpretButton.addActionListener(e -> run(true));
+        right.add(interpretButton);
         right.add(Box.createHorizontalStrut(8));
-        runButton.setToolTipText("Run the lexer (Ctrl+Enter or F5)");
-        runButton.addActionListener(e -> run());
+        runButton.setToolTipText("Run the lexer and parser (Ctrl+Enter or F5)");
+        runButton.addActionListener(e -> run(false));
         right.add(runButton);
 
         header.add(left, BorderLayout.WEST);
@@ -291,6 +455,7 @@ public class ClampzIDE extends JFrame {
         JScrollPane editorScroll = scroll(editor, Theme::surface);
         editorScroll.setRowHeaderView(gutter);
 
+        // Strip above the editor naming the open file and its folder
         JPanel fileStrip = row(Theme::surfaceAlt);
         fileStrip.setBorder(BorderFactory.createCompoundBorder(
             new SideBorder(false, true), BorderFactory.createEmptyBorder(5, 14, 5, 14)));
@@ -308,29 +473,56 @@ public class ClampzIDE extends JFrame {
         output.setFont(CODE_FONT.deriveFont(13f));
         output.setMargin(new Insets(8, 14, 8, 14));
 
-        tokenTable.setFont(CODE_FONT.deriveFont(13f));
-        tokenTable.setRowHeight(22);
-        tokenTable.setShowGrid(false);
-        tokenTable.setIntercellSpacing(new Dimension(0, 0));
-        tokenTable.setFillsViewportHeight(true);
+        // Tokens: Line | Lexeme | Token | Category | Remarks; invalid tokens in the error colour
+        setUpTable(tokenTable, 0, new CellRenderer(col -> switch (col) {
+            case 0 -> theme.muted();
+            case 2 -> theme.keyword();
+            case 3, 4 -> theme.comment();
+            default -> theme.text();
+        }, 0) {
+            @Override
+            public Component getTableCellRendererComponent(
+                    JTable table, Object value, boolean selected, boolean focused, int row, int col) {
+                super.getTableCellRendererComponent(table, value, selected, focused, row, col);
+                if (col > 0 && tokenModel.getValueAt(row, 2) == TokenType.INVALID) {
+                    setForeground(theme.error());
+                }
+                return this;
+            }
+        });
+        int[] tokenWidths = {56, 200, 160, 170, 320};
+        for (int i = 0; i < tokenWidths.length; i++) {
+            tokenTable.getColumnModel().getColumn(i).setPreferredWidth(tokenWidths[i]);
+        }
         tokenTable.getColumnModel().getColumn(0).setMaxWidth(64);
-        tokenTable.getTableHeader().setReorderingAllowed(false);
-        tokenTable.getTableHeader().setDefaultRenderer(new HeaderRenderer());
-        tokenTable.setDefaultRenderer(Object.class, new CellRenderer());
-        tokenTable.addMouseListener(new MouseAdapter() {
+
+        astTree.setFont(CODE_FONT.deriveFont(13f));
+        astTree.setRowHeight(22);
+        astTree.setRootVisible(true);
+        astTree.setShowsRootHandles(true);
+        astTree.setBorder(BorderFactory.createEmptyBorder(6, 8, 6, 8));
+        astTree.setCellRenderer(new AstRenderer());
+        astTree.addMouseListener(new MouseAdapter() {
+            // Double-click a node to jump to the line it came from
             @Override
             public void mouseClicked(MouseEvent e) {
-                int row = tokenTable.getSelectedRow();
-                if (e.getClickCount() == 2 && row >= 0) {
-                    goToLine((Integer) tokenModel.getValueAt(row, 0));
+                if (e.getClickCount() != 2) {
+                    return;
+                }
+                TreePath path = astTree.getPathForLocation(e.getX(), e.getY());
+                if (path != null && path.getLastPathComponent() instanceof DefaultMutableTreeNode node
+                        && node.getUserObject() instanceof AstLabel label && label.line() > 0) {
+                    goToLine(label.line());
                 }
             }
         });
 
         resultBody.add(scroll(output, Theme::surface), "Output");
         resultBody.add(scroll(tokenTable, Theme::surface), "Tokens");
+        resultBody.add(scroll(astTree, Theme::surface), "AST");
         outputTab.addActionListener(e -> showResultTab("Output"));
         tokensTab.addActionListener(e -> showResultTab("Tokens"));
+        astTab.addActionListener(e -> showResultTab("AST"));
         showResultTab("Output");
 
         JPanel resultHeader = themedPanel(new BorderLayout(), Theme::surfaceAlt);
@@ -340,9 +532,14 @@ public class ClampzIDE extends JFrame {
         tabs.add(outputTab);
         tabs.add(Box.createHorizontalStrut(18));
         tabs.add(tokensTab);
+        tabs.add(Box.createHorizontalStrut(18));
+        tabs.add(astTab);
         resultHeader.add(tabs, BorderLayout.WEST);
         JPanel resultActions = row(Theme::surfaceAlt);
-        resultActions.add(menu("Save tokens", "Save the tokens to a .txt file (Ctrl+Shift+T)", this::saveTokens));
+        resultActions.add(menu("Expand", "Expand every node of the AST", () -> setAstExpanded(true)));
+        resultActions.add(menu("Collapse", "Collapse the AST to its statements", () -> setAstExpanded(false)));
+        resultActions.add(menu("Save report", "Save the symbol table and AST to a .txt file (Ctrl+Shift+T)",
+            this::saveTokens));
         resultActions.add(menu("Clear", "Clear the output panel", this::clearOutput));
         resultHeader.add(resultActions, BorderLayout.EAST);
 
@@ -385,7 +582,7 @@ public class ClampzIDE extends JFrame {
         modeTag.setBorder(BorderFactory.createEmptyBorder(4, 10, 4, 10));
         // Fixed width so the message doesn't shift as the tag changes
         modeTag.setPreferredSize(new Dimension(
-            modeTag.getFontMetrics(modeTag.getFont()).stringWidth("ERROR") + 22, 22));
+            modeTag.getFontMetrics(modeTag.getFont()).stringWidth("PARSING") + 22, 22));
         status.setFont(small);
         caretLabel.setFont(small);
         caretLabel.setBorder(BorderFactory.createEmptyBorder(0, 0, 0, 14));
@@ -402,13 +599,45 @@ public class ClampzIDE extends JFrame {
         tokensTab.repaint();
     }
 
+    private void updateAstTab() {
+        astTab.setText(astStatements == 0 ? "AST" : "AST  " + astStatements);
+        astTab.revalidate();
+        astTab.repaint();
+    }
+
     private void showResultTab(String name) {
         resultCards.show(resultBody, name);
         outputTab.selected = name.equals("Output");
         tokensTab.selected = name.equals("Tokens");
-        outputTab.repaint();
-        tokensTab.repaint();
+        astTab.selected = name.equals("AST");
+        for (FlatButton tab : List.of(outputTab, tokensTab, astTab)) {
+            tab.repaint();
+        }
     }
+
+    // Shared look and behaviour of the result tables; double-clicking a row jumps to its line
+    private void setUpTable(JTable table, int lineColumn, CellRenderer renderer) {
+        table.setFont(CODE_FONT.deriveFont(13f));
+        table.setRowHeight(22);
+        table.setShowGrid(false);
+        table.setIntercellSpacing(new Dimension(0, 0));
+        table.setFillsViewportHeight(true);
+        table.getTableHeader().setReorderingAllowed(false);
+        table.getTableHeader().setDefaultRenderer(new HeaderRenderer());
+        table.setDefaultRenderer(Object.class, renderer);
+        table.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mouseClicked(MouseEvent e) {
+                int row = table.getSelectedRow();
+                if (e.getClickCount() == 2 && row >= 0
+                        && table.getModel().getValueAt(row, lineColumn) instanceof Integer line) {
+                    goToLine(line);
+                }
+            }
+        });
+    }
+
+    // ---------- Theme switching ----------
 
     private void toggleTheme() {
         theme = theme.dark() ? LIGHT : DARK;
@@ -430,12 +659,16 @@ public class ClampzIDE extends JFrame {
         output.setSelectionColor(theme.selection());
         output.setCaretColor(theme.surface());
 
-        tokenTable.setBackground(theme.surface());
-        tokenTable.setForeground(theme.text());
-        tokenTable.setGridColor(theme.border());
-        tokenTable.setSelectionBackground(theme.selection());
-        tokenTable.setSelectionForeground(theme.text());
-        tokenTable.getTableHeader().setBackground(theme.surfaceAlt());
+        for (JTable table : List.of(tokenTable)) {
+            table.setBackground(theme.surface());
+            table.setForeground(theme.text());
+            table.setGridColor(theme.border());
+            table.setSelectionBackground(theme.selection());
+            table.setSelectionForeground(theme.text());
+            table.getTableHeader().setBackground(theme.surfaceAlt());
+        }
+
+        astTree.setBackground(theme.surface());
 
         for (JScrollPane pane : scrollPanes) {
             pane.getViewport().setBackground(theme.surface());
@@ -448,6 +681,8 @@ public class ClampzIDE extends JFrame {
         }
         getContentPane().repaint();
     }
+
+    // ---------- Editor behaviour ----------
 
     private void setupEditor() {
         editor.getDocument().addDocumentListener(new DocumentListener() {
@@ -477,6 +712,7 @@ public class ClampzIDE extends JFrame {
             gutter.repaint();
         });
 
+        // Tab inserts four spaces; Enter keeps the current indentation
         editor.getInputMap().put(KeyStroke.getKeyStroke("TAB"), "indent");
         editor.getActionMap().put("indent", new AbstractAction() {
             @Override
@@ -519,8 +755,9 @@ public class ClampzIDE extends JFrame {
         JRootPane root = getRootPane();
         int ctrl = Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx();
         int shift = InputEvent.SHIFT_DOWN_MASK;
-        bind(root, KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, ctrl), "run", this::run);
-        bind(root, KeyStroke.getKeyStroke(KeyEvent.VK_F5, 0), "run", this::run);
+        bind(root, KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, ctrl), "run", () -> run(false));
+        bind(root, KeyStroke.getKeyStroke(KeyEvent.VK_F5, 0), "run", () -> run(false));
+        bind(root, KeyStroke.getKeyStroke(KeyEvent.VK_F6, 0), "interpret", () -> run(true));
         bind(root, KeyStroke.getKeyStroke(KeyEvent.VK_S, ctrl), "save", () -> save(false));
         bind(root, KeyStroke.getKeyStroke(KeyEvent.VK_S, ctrl | shift), "saveAs", () -> save(true));
         bind(root, KeyStroke.getKeyStroke(KeyEvent.VK_T, ctrl | shift), "saveTokens", this::saveTokens);
@@ -549,9 +786,11 @@ public class ClampzIDE extends JFrame {
         editor.getActionMap().put(name, wrapped);
     }
 
+    // ---------- Syntax highlighting ----------
+
     private static final Pattern TYPES = Pattern.compile("\\b(int|float|bool|string|void)\\b");
     private static final Pattern KEYWORDS = Pattern.compile(
-        "\\b(print|read|for|on|stop|skip|cache|class|func|snapshot|undo|destroy|" +
+        "\\b(print|read|for|on|stop|skip|return|cache|class|func|snapshot|undo|destroy|" +
         "create|watch|persist|swap|limit|main|per|lim|snap|dest)\\b");
     private static final Pattern LITERALS = Pattern.compile("\\b(true|false|\\d+(\\.\\d+)?)\\b");
     private static final Pattern STRINGS = Pattern.compile("\"[^\"]*\"?");
@@ -588,9 +827,32 @@ public class ClampzIDE extends JFrame {
         }
     }
 
+    // ---------- Running the lexer, parser and interpreter ----------
+
+    // Thrown from the output stream when the user presses Stop
     private static class StopRequested extends RuntimeException { }
 
-    private void run() {
+    // Ends a run after the lexer or parser reported errors (they are already printed)
+    private static class AnalysisFailed extends RuntimeException {
+        AnalysisFailed(String summary) {
+            super(summary);
+        }
+    }
+
+    // Each error followed by the source line it points at, with a caret under the spot
+    private static void printErrors(List<ClampzError> errors, String source) {
+        for (ClampzError error : errors) {
+            System.err.println(error.getMessage());
+            String snippet = error.snippet(source);
+            if (!snippet.isEmpty()) {
+                System.err.println(snippet);
+            }
+        }
+    }
+
+    private enum Stage { LEXER, PARSER, INTERPRETER }
+
+    private void run(boolean interpret) {
         if (!runButton.isEnabled()) {
             return;
         }
@@ -599,22 +861,22 @@ public class ClampzIDE extends JFrame {
         clearOutput();
         clearErrorLine();
         clearTokens();
-        showResultTab("Tokens");
         runButton.setEnabled(false);
+        interpretButton.setEnabled(false);
         stopButton.setEnabled(true);
         stopRequested = false;
-        setStatus("Analyzing…", StatusKind.BUSY);
+        setStatus(interpret ? "Running\u2026" : "Analyzing\u2026", StatusKind.BUSY);
 
-        Path file = currentFile;
-        Path folder = file != null ? file.toAbsolutePath().getParent() : Path.of("").toAbsolutePath();
-        String sourceName = file != null ? file.getFileName().toString() : "(unsaved program)";
+        String sourceName = currentFile != null ? currentFile.getFileName().toString() : "(unsaved program)";
+        // SymbolTable.txt goes next to the program, or in the working folder if it is not saved yet
+        Path folder = currentFile != null ? currentFile.toAbsolutePath().getParent() : Path.of("").toAbsolutePath();
 
-        Thread worker = new Thread(() -> execute(source, folder, sourceName), "clampz-run");
+        Thread worker = new Thread(() -> execute(source, folder, sourceName, interpret), "clampz-run");
         worker.setDaemon(true);
         worker.start();
     }
 
-    private void execute(String source, Path folder, String sourceName) {
+    private void execute(String source, Path folder, String sourceName, boolean interpret) {
         PrintStream originalOut = System.out;
         PrintStream originalErr = System.err;
         int[] lines = {0};
@@ -635,70 +897,126 @@ public class ClampzIDE extends JFrame {
         };
 
         long started = System.nanoTime();
+        Stage stage = Stage.LEXER;
         String summary;
         StatusKind summaryKind;
+        String tabAfter = "Output";
 
         try {
             System.setOut(new PrintStream(new LineStream(toOutput), true, StandardCharsets.UTF_8));
             System.setErr(new PrintStream(new LineStream(toError), true, StandardCharsets.UTF_8));
 
-            List<Token> tokens = new Lexer(source).scanTokens();
+            // Stage 1: lexical analysis
+            Lexer scanner = new Lexer(source);
+            List<Token> tokens = scanner.scanTokens();
             SwingUtilities.invokeLater(() -> {
                 lastTokens = tokens;
                 lastSourceName = sourceName;
                 for (Token t : tokens) {
                     if (t.type != TokenType.EOF) {
-                        tokenModel.addRow(new Object[] {t.line, t.lexeme, t.type, t.type.category});
+                        String remarks = t.error != null ? t.error : t.remarks != null ? t.remarks : "";
+                        tokenModel.addRow(new Object[] {t.line, t.lexeme, t.type, t.type.category, remarks});
                     }
                 }
                 updateTokenTab();
             });
-
+            System.out.println("=== CLAMPZ LEXER ===");
             try {
-                Path written = SymbolTable.write(folder, sourceName, tokens);
+                Path written = lexer.SymbolTable.write(folder, sourceName, tokens);
                 System.out.println("Symbol table written to " + written);
             } catch (IOException e) {
-                System.err.println("[File Error] Could not write " + SymbolTable.FILE_NAME
+                System.err.println("[File Error] Could not write " + lexer.SymbolTable.FILE_NAME
                     + ": " + e.getMessage());
             }
+            List<ClampzError> lexErrors = scanner.getErrors();
+            if (lexErrors.isEmpty()) {
+                System.out.println("Lexical analysis successful! " + (tokens.size() - 1) + " tokens.");
+            } else {
+                System.out.println((tokens.size() - 1) + " tokens.");
+                printErrors(lexErrors, source);
+            }
 
-            List<Token> invalid = tokens.stream()
-                .filter(t -> t.type == TokenType.INVALID)
-                .toList();
-            if (!invalid.isEmpty()) {
-                for (Token t : invalid) {
-                    System.err.println("[Lexer Error] Line " + t.line + ": Invalid token '"
-                        + t.lexeme + "'. " + t.error);
-                }
-                throw new RuntimeException("[Lexer Error] Line " + invalid.get(0).line + ": "
-                    + invalid.size() + " invalid token(s) found; see the Tokens tab.");
+            // Stage 2: syntax analysis
+            stage = Stage.PARSER;
+            System.out.println();
+            System.out.println("=== CLAMPZ PARSER (AST) ===");
+            Parser parser = new Parser(Lexer.forParser(tokens));
+            List<Parser.Stmt> statements = parser.parse();
+            List<ClampzError> parseErrors = ClampzError.withoutKnockOns(lexErrors, parser.getErrors());
+            int totalErrors = lexErrors.size() + parseErrors.size();
+            if (totalErrors > 0) {
+                printErrors(parseErrors, source);
+                String counts = totalErrors + (totalErrors == 1 ? " error" : " errors")
+                    + " (" + lexErrors.size() + " lexical, " + parseErrors.size() + " syntax)";
+                System.err.println();
+                System.err.println("Syntax analysis failed: " + counts + ".");
+                throw new AnalysisFailed("Syntax analysis failed: " + counts + ".");
+            }
+            for (int i = 0; i < statements.size(); i++) {
+                System.out.println((i + 1) + ". " + statements.get(i).getClass().getSimpleName());
+            }
+            System.out.println();
+            System.out.println("Syntax analysis successful! (0 errors)");
+            System.out.println("Total parsed statements: " + statements.size());
+            DefaultMutableTreeNode root = buildAst(sourceName, statements);
+            SwingUtilities.invokeLater(() -> {
+                lastAst = root;
+                astStatements = statements.size();
+                astModel.setRoot(root);
+                setAstExpanded(false);
+                updateAstTab();
+            });
+            tabAfter = "AST";
+
+            // Stage 3: interpretation (optional)
+            if (interpret) {
+                stage = Stage.INTERPRETER;
+                tabAfter = "Output";
+                System.out.println();
+                System.out.println("=== CLAMPZ OUTPUT ===");
+                new Interpreter().interpret(statements);
+                System.out.println("=====================");
             }
 
             long ms = (System.nanoTime() - started) / 1_000_000;
             if (hadError[0]) {
-                summary = "Finished with errors — see the Output panel.";
+                summary = "Finished with errors \u2014 see the Output panel.";
                 summaryKind = StatusKind.ERROR;
+                tabAfter = "Output";
             } else {
-                summary = "Finished in " + ms + " ms  ·  " + (tokens.size() - 1) + " tokens";
+                summary = (interpret ? "Ran" : "Analyzed") + " in " + ms + " ms  \u00b7  "
+                    + (tokens.size() - 1) + " tokens  \u00b7  " + statements.size() + " statements";
                 summaryKind = StatusKind.OK;
             }
+        } catch (AnalysisFailed e) {
+            // Every error is already in the Output panel
+            summary = e.getMessage();
+            summaryKind = StatusKind.ERROR;
+            tabAfter = "Output";
         } catch (StopRequested e) {
             summary = lines[0] > MAX_OUTPUT_LINES
                 ? "Stopped: output passed " + MAX_OUTPUT_LINES + " lines (possible infinite loop)."
                 : "Stopped by user.";
             summaryKind = StatusKind.ERROR;
         } catch (RuntimeException | StackOverflowError e) {
-            // Lexer errors carry a "[... Error] Line N:" prefix
+            // Lexer and parser errors carry their own "Line N" text
             String message = e instanceof StackOverflowError
-                ? "[Internal Error] The lexer ran out of stack space."
+                ? "[Internal Error] The " + stage.name().toLowerCase() + " ran out of stack space."
                 : e.getMessage() != null ? e.getMessage()
                 : "[Internal Error] " + e.getClass().getName();
+            String prefixed = message.startsWith("[") ? message
+                : "[" + switch (stage) {
+                    case LEXER -> "Lexer";
+                    case PARSER -> "Parser";
+                    case INTERPRETER -> "Runtime";
+                } + " Error] " + message;
             SwingUtilities.invokeLater(() -> {
-                append(message, OutKind.ERROR);
-                markErrorLine(message);
+                append(prefixed, OutKind.ERROR);
+                markErrorLine(prefixed);
             });
-            summary = message;
+            summary = prefixed;
             summaryKind = StatusKind.ERROR;
+            tabAfter = "Output";
         } finally {
             System.setOut(originalOut);
             System.setErr(originalErr);
@@ -706,16 +1024,161 @@ public class ClampzIDE extends JFrame {
 
         String finalSummary = summary;
         StatusKind finalKind = summaryKind;
+        String finalTab = tabAfter;
         SwingUtilities.invokeLater(() -> {
             if (outputLines.isEmpty()) {
                 append("(no output)", OutKind.MUTED);
             }
+            showResultTab(finalTab);
             setStatus(finalSummary, finalKind);
             runButton.setEnabled(true);
+            interpretButton.setEnabled(true);
             stopButton.setEnabled(false);
         });
     }
 
+    // ---------- AST view ----------
+
+    // What a tree node shows; line is where to jump on double-click (0 = nowhere)
+    private record AstLabel(String field, String kind, String detail, int line) {
+        @Override
+        public String toString() {
+            StringBuilder s = new StringBuilder();
+            if (field != null) s.append(field).append(": ");
+            if (kind != null) s.append(kind);
+            if (detail != null) s.append(kind != null ? "  " : "").append(detail);
+            return s.toString();
+        }
+    }
+
+    private DefaultMutableTreeNode buildAst(String sourceName, List<Parser.Stmt> statements) {
+        DefaultMutableTreeNode root = new DefaultMutableTreeNode(
+            new AstLabel(null, "Program", sourceName, 0));
+        for (Parser.Stmt stmt : statements) {
+            root.add(astNode(null, stmt));
+        }
+        return root;
+    }
+
+    // Walks the parser's node classes through their public fields, so new node types show up without changes here
+    private DefaultMutableTreeNode astNode(String field, Object value) {
+        if (value == null) {
+            return new DefaultMutableTreeNode(new AstLabel(field, null, "\u2014", 0));
+        }
+        if (value instanceof Token token) {
+            return new DefaultMutableTreeNode(new AstLabel(field, null, token.lexeme, token.line));
+        }
+        if (value instanceof List<?> list) {
+            DefaultMutableTreeNode node = new DefaultMutableTreeNode(
+                new AstLabel(field, null, "[" + list.size() + "]", 0));
+            int i = 0;
+            for (Object item : list) {
+                node.add(astNode(String.valueOf(i++), item));
+            }
+            return node;
+        }
+        if (value.getClass().getEnclosingClass() != Parser.class) {
+            return new DefaultMutableTreeNode(new AstLabel(field, null, String.valueOf(value), 0));
+        }
+
+        List<Field> fields = new ArrayList<>();
+        for (Field f : value.getClass().getFields()) {
+            if (!Modifier.isStatic(f.getModifiers())) {
+                fields.add(f);
+            }
+        }
+        String kind = value.getClass().getSimpleName();
+        int line = firstLine(value, 0);
+
+        // Leaf nodes like Literal and Variable read better on one line
+        if (fields.size() == 1) {
+            Object only = read(fields.get(0), value);
+            if (only instanceof Token token) {
+                return new DefaultMutableTreeNode(new AstLabel(field, kind, token.lexeme, token.line));
+            }
+        }
+        DefaultMutableTreeNode node = new DefaultMutableTreeNode(
+            new AstLabel(field, kind, summary(value), line));
+        for (Field f : fields) {
+            node.add(astNode(f.getName(), read(f, value)));
+        }
+        return node;
+    }
+
+    // A short name shown beside a node, such as the declared variable or called function
+    private String summary(Object node) {
+        for (String name : new String[] {"name", "callee", "method", "target", "instanceName", "field"}) {
+            try {
+                Object value = node.getClass().getField(name).get(node);
+                if (value instanceof Token token) {
+                    return token.lexeme;
+                }
+            } catch (ReflectiveOperationException ignored) {
+                // This node type has no such field
+            }
+        }
+        return null;
+    }
+
+    // The line of the first token inside a node, searched depth-first
+    private int firstLine(Object value, int depth) {
+        if (value == null || depth > 12) {
+            return 0;
+        }
+        if (value instanceof Token token) {
+            return token.line;
+        }
+        if (value instanceof List<?> list) {
+            for (Object item : list) {
+                int line = firstLine(item, depth + 1);
+                if (line > 0) return line;
+            }
+            return 0;
+        }
+        if (value.getClass().getEnclosingClass() != Parser.class) {
+            return 0;
+        }
+        for (Field f : value.getClass().getFields()) {
+            if (!Modifier.isStatic(f.getModifiers())) {
+                int line = firstLine(read(f, value), depth + 1);
+                if (line > 0) return line;
+            }
+        }
+        return 0;
+    }
+
+    private static Object read(Field field, Object owner) {
+        try {
+            return field.get(owner);
+        } catch (IllegalAccessException e) {
+            return "?";
+        }
+    }
+
+    private void setAstExpanded(boolean expanded) {
+        if (expanded) {
+            for (int row = 0; row < astTree.getRowCount(); row++) {
+                astTree.expandRow(row);
+            }
+        } else {
+            for (int row = astTree.getRowCount() - 1; row > 0; row--) {
+                astTree.collapseRow(row);
+            }
+            astTree.expandRow(0);
+        }
+    }
+
+    // Plain-text tree for the saved report
+    private void appendTree(StringBuilder out, DefaultMutableTreeNode node, String indent, boolean last, boolean root) {
+        out.append(root ? "" : indent + (last ? "\u2514\u2500 " : "\u251c\u2500 ")).append(node.getUserObject()).append("\n");
+        String childIndent = root ? "" : indent + (last ? "   " : "\u2502  ");
+        for (int i = 0; i < node.getChildCount(); i++) {
+            appendTree(out, (DefaultMutableTreeNode) node.getChildAt(i), childIndent,
+                i == node.getChildCount() - 1, false);
+        }
+    }
+
+    // Splits written bytes into lines and hands each one to a consumer
     private class LineStream extends OutputStream {
         private final Consumer<String> sink;
         private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
@@ -738,6 +1201,8 @@ public class ClampzIDE extends JFrame {
             }
         }
     }
+
+    // ---------- Output panel ----------
 
     private void append(String text, OutKind kind) {
         OutLine line = new OutLine(text, kind);
@@ -762,6 +1227,7 @@ public class ClampzIDE extends JFrame {
         }
     }
 
+    // Redraw every output line using the current theme's colours
     private void renderOutput() {
         output.setText("");
         for (OutLine line : outputLines) {
@@ -773,6 +1239,8 @@ public class ClampzIDE extends JFrame {
         outputLines.clear();
         output.setText("");
     }
+
+    // ---------- Error line marking ----------
 
     private static final Pattern LINE_NUMBER = Pattern.compile("[Ll]ine (\\d+)");
 
@@ -825,6 +1293,8 @@ public class ClampzIDE extends JFrame {
         }
     }
 
+    // ---------- Files ----------
+
     private void newFile() {
         if (confirmDiscard()) {
             setEditorText("");
@@ -858,6 +1328,8 @@ public class ClampzIDE extends JFrame {
             showError(e.getMessage());
         }
     }
+
+    // ---------- Drag and drop ----------
 
     // Accept files dropped anywhere on the window; text drag/paste keeps working in the panes
     private void setupFileDrop() {
@@ -943,7 +1415,7 @@ public class ClampzIDE extends JFrame {
         }
         openFile(path);
         if (files.size() > 1 && path.equals(currentFile)) {
-            setStatus("Opened " + path.getFileName() + " — only one file can be open, so the other "
+            setStatus("Opened " + path.getFileName() + " \u2014 only one file can be open, so the other "
                 + (files.size() - 1) + " dropped file(s) were ignored.", StatusKind.MUTED);
         }
     }
@@ -972,22 +1444,44 @@ public class ClampzIDE extends JFrame {
         }
     }
 
+    // Clears the token table and the AST, which always come from the same analysis
     private void clearTokens() {
         tokenModel.setRowCount(0);
         lastTokens = null;
+        lastAst = null;
         lastSourceName = null;
+        astStatements = 0;
+        astModel.setRoot(new DefaultMutableTreeNode(new AstLabel(null, "Program", "(not parsed yet)", 0)));
         updateTokenTab();
+        updateAstTab();
     }
 
+    // Plain-text report of the last analysis: the token table, then the AST if parsing succeeded
+    private String formatReport() {
+        StringBuilder out = new StringBuilder();
+        String rule = "-".repeat(72) + "\n";
+        out.append("CLAMPZ ANALYSIS REPORT\n\n");
+        out.append(lexer.SymbolTable.format(lastSourceName, lastTokens)).append("\n");
+        out.append("ABSTRACT SYNTAX TREE\n").append(rule);
+        if (lastAst == null) {
+            out.append("(parsing failed; see the error in the Output panel)\n");
+        } else {
+            appendTree(out, lastAst, "", true, true);
+            out.append(rule).append("Total statements: ").append(lastAst.getChildCount()).append("\n");
+        }
+        return out.toString();
+    }
+
+    // Save the tokens and AST from the last analysis as a text file
     private void saveTokens() {
         if (lastTokens == null) {
-            setStatus("Nothing to save yet — press Analyze first.", StatusKind.ERROR);
+            setStatus("Nothing to save yet \u2014 press Analyze first.", StatusKind.ERROR);
             return;
         }
         Path dir = currentFile != null ? currentFile.toAbsolutePath().getParent() : Path.of("");
         String base = currentFile != null
-            ? currentFile.getFileName().toString().replaceFirst("(?i)\\.(clampz|clz)$", "") + "_tokens.txt"
-            : SymbolTable.FILE_NAME;
+            ? currentFile.getFileName().toString().replaceFirst("(?i)\\.(clampz|clz)$", "") + "_report.txt"
+            : "ParserReport.txt";
         JFileChooser chooser = new JFileChooser(Files.isDirectory(dir) ? dir.toFile() : null);
         chooser.setFileFilter(new FileNameExtensionFilter("Text files (*.txt)", "txt"));
         chooser.setSelectedFile(dir.toAbsolutePath().resolve(base).toFile());
@@ -1004,10 +1498,10 @@ public class ClampzIDE extends JFrame {
             return;
         }
         try {
-            SourceFiles.write(chosen, SymbolTable.format(lastSourceName, lastTokens));
-            setStatus("Tokens saved to " + chosen.toAbsolutePath(), StatusKind.OK);
+            SourceFiles.write(chosen, formatReport());
+            setStatus("Report saved to " + chosen.toAbsolutePath(), StatusKind.OK);
         } catch (IOException e) {
-            setStatus("Could not save tokens to " + chosen.getFileName(), StatusKind.ERROR);
+            setStatus("Could not save the report to " + chosen.getFileName(), StatusKind.ERROR);
             showError(e.getMessage());
         }
     }
@@ -1020,6 +1514,7 @@ public class ClampzIDE extends JFrame {
         return chooser;
     }
 
+    // Ask before throwing away unsaved changes
     private boolean confirmDiscard() {
         if (!dirty) {
             return true;
@@ -1033,6 +1528,8 @@ public class ClampzIDE extends JFrame {
         return choice == JOptionPane.NO_OPTION;
     }
 
+    // ---------- Helpers ----------
+
     private void setEditorText(String text) {
         editor.setText(text.replace("\r\n", "\n"));
         editor.setCaretPosition(0);
@@ -1045,6 +1542,7 @@ public class ClampzIDE extends JFrame {
         fileLabel.setText(displayName() + (dirty ? " *" : ""));
         Path folder = currentFile != null ? currentFile.toAbsolutePath().getParent() : null;
         Path cwd = Path.of("").toAbsolutePath();
+        // Show folders inside the working directory relative to it, so the strip stays short
         pathLabel.setText(folder == null ? "not saved"
             : folder.startsWith(cwd) ? "./" + cwd.relativize(folder).toString().replace('\\', '/')
             : folder.toString());
@@ -1059,7 +1557,7 @@ public class ClampzIDE extends JFrame {
         statusKind = kind;
         modeTag.setText(switch (kind) {
             case MUTED -> "READY";
-            case BUSY -> "LEXING";
+            case BUSY -> "PARSING";
             case OK -> "DONE";
             case ERROR -> "ERROR";
         });
@@ -1092,6 +1590,9 @@ public class ClampzIDE extends JFrame {
         return g2;
     }
 
+    // ---------- Themed building blocks ----------
+
+    // A panel whose background follows the current theme
     private JPanel themedPanel(LayoutManager layout, Function<Theme, Color> background) {
         return new JPanel(layout) {
             @Override
@@ -1101,12 +1602,14 @@ public class ClampzIDE extends JFrame {
         };
     }
 
+    // A horizontal row of components with a themed background
     private JPanel row(Function<Theme, Color> background) {
         JPanel panel = themedPanel(null, background);
         panel.setLayout(new BoxLayout(panel, BoxLayout.X_AXIS));
         return panel;
     }
 
+    // A label whose text colour follows the current theme
     private JLabel themedLabel(String text, Function<Theme, Color> foreground) {
         return new JLabel(text) {
             @Override
@@ -1138,6 +1641,7 @@ public class ClampzIDE extends JFrame {
         return pane;
     }
 
+    // A 1px themed line on the top and/or bottom edge
     private class SideBorder extends AbstractBorder {
         private final boolean top;
         private final boolean bottom;
@@ -1162,6 +1666,7 @@ public class ClampzIDE extends JFrame {
 
     private enum Kind { MENU, PRIMARY, TAB }
 
+    // Flat square-cornered button painted by hand so it matches both themes
     private class FlatButton extends JButton {
         private static final int HINT_GAP = 12;
 
@@ -1267,6 +1772,7 @@ public class ClampzIDE extends JFrame {
         }
     }
 
+    // Thin upright line separating groups in the header
     private class VerticalRule extends JComponent {
         @Override
         public Dimension getPreferredSize() {
@@ -1285,6 +1791,9 @@ public class ClampzIDE extends JFrame {
         }
     }
 
+    // ---------- Scrollbars and table ----------
+
+    // Slim scrollbar without arrow buttons
     private class ThinScrollBarUI extends BasicScrollBarUI {
         @Override
         protected JButton createDecreaseButton(int orientation) {
@@ -1337,25 +1846,71 @@ public class ClampzIDE extends JFrame {
         }
     }
 
+    // Table cells coloured per column by the current theme; the given columns are right-aligned numbers
     private class CellRenderer extends DefaultTableCellRenderer {
+        private final java.util.function.IntFunction<Color> columnColor;
+        private final List<Integer> rightAligned;
+
+        CellRenderer(java.util.function.IntFunction<Color> columnColor, Integer... rightAligned) {
+            this.columnColor = columnColor;
+            this.rightAligned = List.of(rightAligned);
+        }
+
         @Override
         public Component getTableCellRendererComponent(
                 JTable table, Object value, boolean selected, boolean focused, int row, int col) {
             super.getTableCellRendererComponent(table, value, selected, false, row, col);
             setBorder(BorderFactory.createEmptyBorder(0, 12, 0, 12));
+            // Faint banding every other row keeps long tables readable without grid lines
             setBackground(selected ? theme.selection()
                 : row % 2 == 1 ? theme.surfaceAlt() : theme.surface());
-            setHorizontalAlignment(col == 0 ? RIGHT : LEFT);
-            boolean invalid = tokenModel.getValueAt(row, 2) == TokenType.INVALID;
-            setForeground(invalid && col > 0 ? theme.error() : switch (col) {
-                case 0, 3 -> theme.muted();
-                case 2 -> theme.keyword();
-                default -> theme.text();
-            });
+            setHorizontalAlignment(rightAligned.contains(col) ? RIGHT : LEFT);
+            setForeground(columnColor.apply(col));
+            setToolTipText(value == null ? null : value.toString());
             return this;
         }
     }
 
+    // Node kind in the keyword colour, field names muted, values in the text colour
+    private class AstRenderer extends DefaultTreeCellRenderer {
+        @Override
+        public Component getTreeCellRendererComponent(JTree tree, Object value, boolean selected,
+                boolean expanded, boolean leaf, int row, boolean focused) {
+            super.getTreeCellRendererComponent(tree, value, selected, expanded, leaf, row, false);
+            setIcon(null);
+            setBackgroundNonSelectionColor(theme.surface());
+            setBackgroundSelectionColor(theme.selection());
+            setBorderSelectionColor(null);
+            setOpaque(false);
+            Object user = value instanceof DefaultMutableTreeNode node ? node.getUserObject() : value;
+            if (user instanceof AstLabel label) {
+                setText("<html>" + coloured(label.field() == null ? null : label.field() + ":", theme.muted())
+                    + coloured(label.kind(), theme.keyword(), true)
+                    + coloured(label.detail(), label.kind() == null ? theme.text() : theme.literal())
+                    + (label.line() > 0 && !leaf ? coloured("  line " + label.line(), theme.comment()) : "")
+                    + "</html>");
+            } else {
+                setForeground(theme.text());
+            }
+            return this;
+        }
+
+        private String coloured(String text, Color color) {
+            return coloured(text, color, false);
+        }
+
+        private String coloured(String text, Color color, boolean bold) {
+            if (text == null) {
+                return "";
+            }
+            String escaped = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+            String body = String.format("<span style='color:#%06x'>%s</span>&nbsp;",
+                color.getRGB() & 0xFFFFFF, escaped);
+            return bold ? "<b>" + body + "</b>" : body;
+        }
+    }
+
+    // Draws line numbers beside the editor, marking the current and error lines
     private class LineGutter extends JComponent {
 
         LineGutter() {

@@ -1,0 +1,82 @@
+// =========================================================
+// SAMPLE 2: Parser showcase (use Analyze, F5)
+// Covers classes, functions, objects and CLAMPZ-only statements
+// =========================================================
+
+int coins = 100;
+string shopName = "Corner Store";
+cache priceTable;
+int stock lim (0, 50) = 20;
+
+// A class with a clamped field and two methods
+class Player {
+    int hp limit (0, 100) = 100;
+    int level = 1;
+    string name = "Hero";
+
+    func void heal(int amount) {
+        hp = hp + amount;
+        print(hp);
+    }
+
+    func void levelUp() {
+        level++;
+        print(level);
+    }
+}
+
+// A typed function with parameters
+func int buy(int price, int qty) {
+    int total = price * qty;
+    return total;
+}
+
+func void main() {
+    // Input and output
+    string username = "";
+    read(username);
+    print("Welcome, " + username);
+
+    // Save values between runs
+    persist(coins);
+    per(shopName);
+
+    // Create objects and use their fields and methods
+    create(Player, p1);
+    create(Player, p2);
+    p1.hp = 40;
+    p1.heal(25);
+    p2.levelUp();
+
+    // React whenever coins changes
+    watch(coins) {
+        print("Coins changed!");
+    }
+
+    // Save a checkpoint, change something, then undo it
+    snapshot(p1, "beforeFight");
+    p1.hp = 5;
+    undo(p1);
+
+    // Swap two objects
+    swap(p1, p2);
+
+    // Function call inside an expression
+    int cost = buy(15, 2) + 5;
+    coins = coins - cost;
+
+    on (coins < 0) {
+        print("Not enough coins!");
+    } on {
+        print("Purchase complete.");
+    }
+
+    for (int i = 0; i < 3; i++) {
+        print(i);
+    }
+
+    // Clean up: one object, a whole class, then everything
+    destroy(p2);
+    dest(Player);
+    destroy();
+}

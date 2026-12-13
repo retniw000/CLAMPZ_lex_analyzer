@@ -1,5 +1,6 @@
 package lexer;
 
+import diagnostics.ClampzError;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
@@ -16,6 +17,9 @@ public class Lexer {
     private int line = 1;
     // Line the current token started on, so multi-line strings and comments report their first line
     private int startLine = 1;
+    // Index where the current line begins, and the column the current token started on
+    private int lineStart = 0;
+    private int startColumn = 1;
 
     private static final Map<String, TokenType> keywords = Map.ofEntries(
         Map.entry("int", TokenType.INT),
@@ -35,6 +39,7 @@ public class Lexer {
         Map.entry("watch", TokenType.WATCH),
         Map.entry("swap", TokenType.SWAP),
         Map.entry("stop", TokenType.STOP),
+        Map.entry("return", TokenType.RETURN),
 
         Map.entry("main", TokenType.MAIN),
         Map.entry("skip", TokenType.SKIP),
@@ -81,10 +86,11 @@ public class Lexer {
         while (!isAtEnd()) {
             start = current;
             startLine = line;
+            startColumn = start - lineStart + 1;
             scanToken();
         }
 
-        tokens.add(new Token(TokenType.EOF, "", line));
+        tokens.add(new Token(TokenType.EOF, "", line, current - lineStart + 1, null, null));
 
         return tokens;
     }
@@ -180,7 +186,7 @@ public class Lexer {
                 break;
 
             case '\n':
-                line++;
+                newLine();
                 break;
 
             case '"':
@@ -230,10 +236,10 @@ public class Lexer {
         String[] parts = fullForms.get(text);
         if (parts != null) {
             // Full form = shorthand keyword + noise word, both on the same line
-            tokens.add(new Token(TokenType.valueOf(parts[2]), parts[0], startLine,
+            tokens.add(new Token(TokenType.valueOf(parts[2]), parts[0], startLine, startColumn,
                 null, "Shorthand of '" + text + "'"));
             tokens.add(new Token(TokenType.NOISE_WORD, parts[1], startLine,
-                null, "Optional noise word of '" + text + "'"));
+                startColumn + parts[0].length(), null,"Optional noise word of '" + text + "'"));
             return;
         }
 
@@ -292,7 +298,7 @@ public class Lexer {
         while (peek() != '"' && !isAtEnd()) {
 
             if (peek() == '\n') {
-                line++;
+                newLine();
             }
 
             advance();
@@ -341,7 +347,7 @@ public class Lexer {
             }
 
             if (peek() == '\n') {
-                line++;
+                newLine();
             }
 
             advance();
@@ -373,6 +379,37 @@ public class Lexer {
     private boolean followsOperand() {
         Token previous = previousToken();
         return previous != null && operandEnds.contains(previous.type);
+    }
+
+    private void newLine() {
+        line++;
+        lineStart = current;
+    }
+
+    // Every INVALID token as an error with its line and column, for the parser stage
+    public List<ClampzError> getErrors() {
+        List<ClampzError> errors = new ArrayList<>();
+        for (Token token : tokens) {
+            if (token.type == TokenType.INVALID) {
+                // An unterminated string or comment runs to the end of the file: show only its start
+                String lexeme = token.lexeme.lines().findFirst().orElse("").strip();
+                if (lexeme.length() > 20) {
+                    lexeme = lexeme.substring(0, 17) + "...";
+                } else if (!lexeme.equals(token.lexeme)) {
+                    lexeme += "...";
+                }
+                errors.add(new ClampzError(ClampzError.Stage.LEXER, token.line, token.column,
+                    "Invalid token '" + lexeme + "'. " + token.error));
+            }
+        }
+        return errors;
+    }
+
+    // The tokens the parser reads: comments, noise words and invalid tokens are left out
+    public static List<Token> forParser(List<Token> tokens) {
+        return tokens.stream()
+            .filter(token -> !token.type.isIgnoredByParser() && token.type != TokenType.INVALID)
+            .toList();
     }
 
     private void consumeWordRest() {
@@ -433,11 +470,11 @@ public class Lexer {
 
         String text = source.substring(start, current);
 
-        tokens.add(new Token(type, text, startLine, null, remarks));
+        tokens.add(new Token(type, text, startLine, startColumn, null, remarks));
     }
 
     private void invalid(String reason) {
         tokens.add(new Token(TokenType.INVALID,
-            source.substring(start, current).stripTrailing(), startLine, reason));
+            source.substring(start, current).stripTrailing(), startLine, startColumn, reason, null));
     }
 }

@@ -24,6 +24,7 @@ public enum TokenType {
     SWAP(Category.KEYWORD),
     LIMIT(Category.KEYWORD),
     STOP(Category.KEYWORD),
+    RETURN(Category.KEYWORD),
 
     MAIN(Category.RESERVED_WORD),
     SKIP(Category.RESERVED_WORD),
