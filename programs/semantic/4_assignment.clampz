@@ -1,0 +1,12 @@
+int main() {
+    int count = 0;
+    string name = "Ace";
+    count = "ten";
+    name = 5;
+    total = 3;
+    float avg = 1.5;
+    avg = count;
+    count = avg;
+    print(count + avg);
+    print(name);
+}

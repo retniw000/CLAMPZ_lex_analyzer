@@ -1,0 +1,23 @@
+func int add(int a, int b) {
+    return a + b;
+}
+func void greet() { print("hi"); }
+class Enemy { int hp limit (0, 100) = 100; func void hit(int d) { hp = hp - d; } }
+int main() {
+    int r = add(1);
+    int s = add(1, "two");
+    int t = 10 / 0;
+    create(Enemy, e);
+    e.hp = 500;
+    e.mana = 3;
+    e.fly();
+    undo(e);
+    create(Ghost, g);
+    destroy(e);
+    print(e.hp);
+    string w = "a";
+    int n = 1;
+    swap(w, n);
+    print(r + s + t + n);
+    print(w);
+}

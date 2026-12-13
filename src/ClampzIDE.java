@@ -4,6 +4,9 @@ import lexer.Lexer;
 import lexer.Token;
 import lexer.TokenType;
 import parser.Parser;
+import semantic.SemanticAnalyzer;
+import semantic.Symbol;
+import semantic.SymbolTable;
 
 import javax.swing.*;
 import javax.swing.border.AbstractBorder;
@@ -251,7 +254,7 @@ public class ClampzIDE extends JFrame {
         "    print(\"total = \" + total);\n" +
         "}\n";
 
-    private enum OutKind { NORMAL, ERROR, MUTED }
+    private enum OutKind { NORMAL, ERROR, WARNING, MUTED }
 
     private enum StatusKind { MUTED, BUSY, OK, ERROR }
 
@@ -294,6 +297,27 @@ public class ClampzIDE extends JFrame {
             }
         };
     private final JTable tokenTable = new JTable(tokenModel);
+
+    // Semantic analysis results: the final symbol table and every change to its values
+    private final DefaultTableModel symbolModel = readOnlyModel(
+        "No.", "Name", "Kind", "Type", "Scope", "Line", "Limit", "Used", "Value");
+    private final JTable symbolTable = new JTable(symbolModel);
+    private final DefaultTableModel changeModel = readOnlyModel("Line", "Symbol", "Before", "After", "Reason");
+    private final JTable changeTable = new JTable(changeModel);
+    private final FlatButton symbolsTab = new FlatButton("SYMBOLS", null, Kind.TAB);
+    private final FlatButton changesTab = new FlatButton("CHANGES", null, Kind.TAB);
+    // Text versions for the saved report; null until semantic analysis has run
+    private String lastSymbolText;
+    private String lastChangeText;
+
+    private static DefaultTableModel readOnlyModel(String... columns) {
+        return new DefaultTableModel(columns, 0) {
+            @Override
+            public boolean isCellEditable(int row, int column) {
+                return false;
+            }
+        };
+    }
     private final DefaultTreeModel astModel = new DefaultTreeModel(new DefaultMutableTreeNode("Program"));
     private final JTree astTree = new JTree(astModel);
     private int astStatements;
@@ -496,6 +520,33 @@ public class ClampzIDE extends JFrame {
         }
         tokenTable.getColumnModel().getColumn(0).setMaxWidth(64);
 
+        // Symbols: No. | Name | Kind | Type | Scope | Line | Limit | Used | Value
+        setUpTable(symbolTable, 5, new CellRenderer(col -> switch (col) {
+            case 0, 4, 5, 7 -> theme.muted();
+            case 2 -> theme.keyword();
+            case 3 -> theme.type();
+            case 6, 8 -> theme.literal();
+            default -> theme.text();
+        }, 0, 5));
+        int[] symbolWidths = {44, 120, 80, 70, 140, 48, 80, 48, 260};
+        for (int i = 0; i < symbolWidths.length; i++) {
+            symbolTable.getColumnModel().getColumn(i).setPreferredWidth(symbolWidths[i]);
+        }
+        symbolTable.getColumnModel().getColumn(0).setMaxWidth(56);
+        symbolTable.getColumnModel().getColumn(5).setMaxWidth(60);
+
+        // Changes: Line | Symbol | Before | After | Reason
+        setUpTable(changeTable, 0, new CellRenderer(col -> switch (col) {
+            case 0, 2, 4 -> theme.muted();
+            case 3 -> theme.literal();
+            default -> theme.text();
+        }, 0));
+        int[] changeWidths = {56, 130, 150, 150, 380};
+        for (int i = 0; i < changeWidths.length; i++) {
+            changeTable.getColumnModel().getColumn(i).setPreferredWidth(changeWidths[i]);
+        }
+        changeTable.getColumnModel().getColumn(0).setMaxWidth(64);
+
         astTree.setFont(CODE_FONT.deriveFont(13f));
         astTree.setRowHeight(22);
         astTree.setRootVisible(true);
@@ -520,9 +571,13 @@ public class ClampzIDE extends JFrame {
         resultBody.add(scroll(output, Theme::surface), "Output");
         resultBody.add(scroll(tokenTable, Theme::surface), "Tokens");
         resultBody.add(scroll(astTree, Theme::surface), "AST");
+        resultBody.add(scroll(symbolTable, Theme::surface), "Symbols");
+        resultBody.add(scroll(changeTable, Theme::surface), "Changes");
         outputTab.addActionListener(e -> showResultTab("Output"));
         tokensTab.addActionListener(e -> showResultTab("Tokens"));
         astTab.addActionListener(e -> showResultTab("AST"));
+        symbolsTab.addActionListener(e -> showResultTab("Symbols"));
+        changesTab.addActionListener(e -> showResultTab("Changes"));
         showResultTab("Output");
 
         JPanel resultHeader = themedPanel(new BorderLayout(), Theme::surfaceAlt);
@@ -534,11 +589,16 @@ public class ClampzIDE extends JFrame {
         tabs.add(tokensTab);
         tabs.add(Box.createHorizontalStrut(18));
         tabs.add(astTab);
+        tabs.add(Box.createHorizontalStrut(18));
+        tabs.add(symbolsTab);
+        tabs.add(Box.createHorizontalStrut(18));
+        tabs.add(changesTab);
         resultHeader.add(tabs, BorderLayout.WEST);
         JPanel resultActions = row(Theme::surfaceAlt);
         resultActions.add(menu("Expand", "Expand every node of the AST", () -> setAstExpanded(true)));
         resultActions.add(menu("Collapse", "Collapse the AST to its statements", () -> setAstExpanded(false)));
-        resultActions.add(menu("Save report", "Save the symbol table and AST to a .txt file (Ctrl+Shift+T)",
+        resultActions.add(menu("Rules", "Show the semantic rule for each syntactic rule", this::showRules));
+        resultActions.add(menu("Save report", "Save the tokens, AST and symbol table to a .txt file (Ctrl+Shift+T)",
             this::saveTokens));
         resultActions.add(menu("Clear", "Clear the output panel", this::clearOutput));
         resultHeader.add(resultActions, BorderLayout.EAST);
@@ -605,12 +665,25 @@ public class ClampzIDE extends JFrame {
         astTab.repaint();
     }
 
+    private void updateSemanticTabs() {
+        int symbols = symbolModel.getRowCount();
+        int changes = changeModel.getRowCount();
+        symbolsTab.setText(symbols == 0 ? "SYMBOLS" : "SYMBOLS  " + symbols);
+        changesTab.setText(changes == 0 ? "CHANGES" : "CHANGES  " + changes);
+        for (FlatButton tab : List.of(symbolsTab, changesTab)) {
+            tab.revalidate();
+            tab.repaint();
+        }
+    }
+
     private void showResultTab(String name) {
         resultCards.show(resultBody, name);
         outputTab.selected = name.equals("Output");
         tokensTab.selected = name.equals("Tokens");
         astTab.selected = name.equals("AST");
-        for (FlatButton tab : List.of(outputTab, tokensTab, astTab)) {
+        symbolsTab.selected = name.equals("Symbols");
+        changesTab.selected = name.equals("Changes");
+        for (FlatButton tab : List.of(outputTab, tokensTab, astTab, symbolsTab, changesTab)) {
             tab.repaint();
         }
     }
@@ -637,6 +710,29 @@ public class ClampzIDE extends JFrame {
         });
     }
 
+    // The semantic rule applied to each syntactic rule (evidence for "a rule for every syntactic rule")
+    private void showRules() {
+        DefaultTableModel model = readOnlyModel("Rule", "Syntax", "Semantic rule");
+        for (SemanticAnalyzer.Rule rule : SemanticAnalyzer.RULES) {
+            model.addRow(new Object[] {rule.id(), rule.syntax(), rule.rule()});
+        }
+        JTable table = new JTable(model);
+        setUpTable(table, 0, new CellRenderer(col -> switch (col) {
+            case 0 -> theme.muted();
+            case 1 -> theme.keyword();
+            default -> theme.text();
+        }));
+        table.getColumnModel().getColumn(0).setMaxWidth(50);
+        table.getColumnModel().getColumn(1).setPreferredWidth(330);
+        table.getColumnModel().getColumn(2).setPreferredWidth(720);
+        table.setBackground(theme.surface());
+        table.getTableHeader().setBackground(theme.surfaceAlt());
+        JScrollPane pane = new JScrollPane(table);
+        pane.setPreferredSize(new Dimension(1100, 560));
+        pane.getViewport().setBackground(theme.surface());
+        JOptionPane.showMessageDialog(this, pane, "CLAMPZ semantic rules", JOptionPane.PLAIN_MESSAGE);
+    }
+
     // ---------- Theme switching ----------
 
     private void toggleTheme() {
@@ -659,7 +755,7 @@ public class ClampzIDE extends JFrame {
         output.setSelectionColor(theme.selection());
         output.setCaretColor(theme.surface());
 
-        for (JTable table : List.of(tokenTable)) {
+        for (JTable table : List.of(tokenTable, symbolTable, changeTable)) {
             table.setBackground(theme.surface());
             table.setForeground(theme.text());
             table.setGridColor(theme.border());
@@ -850,7 +946,7 @@ public class ClampzIDE extends JFrame {
         }
     }
 
-    private enum Stage { LEXER, PARSER, INTERPRETER }
+    private enum Stage { LEXER, PARSER, SEMANTIC, INTERPRETER }
 
     private void run(boolean interpret) {
         if (!runButton.isEnabled()) {
@@ -968,7 +1064,55 @@ public class ClampzIDE extends JFrame {
             });
             tabAfter = "AST";
 
-            // Stage 3: interpretation (optional)
+            // Stage 3: semantic analysis
+            stage = Stage.SEMANTIC;
+            System.out.println();
+            System.out.println("=== CLAMPZ SEMANTIC ANALYZER ===");
+            SemanticAnalyzer analyzer = new SemanticAnalyzer();
+            analyzer.analyze(statements);
+            SymbolTable symbols = analyzer.getTable();
+            String symbolText = symbols.formatTable();
+            String changeText = symbols.formatChanges();
+            List<Object[]> symbolRows = new ArrayList<>();
+            int n = 0;
+            for (Symbol s : symbols.all) {
+                symbolRows.add(new Object[] {++n, s.name, s.kindText(), s.type.toString(), s.scope,
+                    s.declaredAt.line, s.limitText(), s.used || s.called ? "yes" : "no", s.valueText()});
+            }
+            List<Object[]> changeRows = new ArrayList<>();
+            for (SymbolTable.Change c : symbols.changes) {
+                changeRows.add(new Object[] {c.line(), c.target(), c.before(), c.after(), c.reason()});
+            }
+            SwingUtilities.invokeLater(() -> {
+                lastSymbolText = symbolText;
+                lastChangeText = changeText;
+                symbolRows.forEach(symbolModel::addRow);
+                changeRows.forEach(changeModel::addRow);
+                updateSemanticTabs();
+            });
+            printErrors(analyzer.getErrors(), source);
+            for (ClampzError warning : analyzer.getWarnings()) {
+                String text = warning.getMessage() + "\n" + warning.snippet(source);
+                SwingUtilities.invokeLater(() -> {
+                    for (String line : text.split("\n")) {
+                        append(line, OutKind.WARNING);
+                    }
+                });
+            }
+            int semanticErrors = analyzer.getErrors().size();
+            int warningCount = analyzer.getWarnings().size();
+            String warningText = warningCount + (warningCount == 1 ? " warning" : " warnings");
+            if (semanticErrors > 0) {
+                String counts = semanticErrors + (semanticErrors == 1 ? " error, " : " errors, ") + warningText;
+                System.err.println();
+                System.err.println("Semantic analysis failed: " + counts + ".");
+                throw new AnalysisFailed("Semantic analysis failed: " + counts + ".");
+            }
+            System.out.println("Semantic analysis successful! (0 errors, " + warningText + ")");
+            System.out.println("Symbols: " + symbols.all.size() + "  \u00b7  value changes: " + symbols.changes.size());
+            tabAfter = warningCount > 0 ? "Output" : "Symbols";
+
+            // Stage 4: interpretation (optional)
             if (interpret) {
                 stage = Stage.INTERPRETER;
                 tabAfter = "Output";
@@ -985,7 +1129,8 @@ public class ClampzIDE extends JFrame {
                 tabAfter = "Output";
             } else {
                 summary = (interpret ? "Ran" : "Analyzed") + " in " + ms + " ms  \u00b7  "
-                    + (tokens.size() - 1) + " tokens  \u00b7  " + statements.size() + " statements";
+                    + (tokens.size() - 1) + " tokens  \u00b7  " + statements.size() + " statements  \u00b7  "
+                    + symbols.all.size() + " symbols  \u00b7  " + warningText;
                 summaryKind = StatusKind.OK;
             }
         } catch (AnalysisFailed e) {
@@ -1008,6 +1153,7 @@ public class ClampzIDE extends JFrame {
                 : "[" + switch (stage) {
                     case LEXER -> "Lexer";
                     case PARSER -> "Parser";
+                    case SEMANTIC -> "Semantic";
                     case INTERPRETER -> "Runtime";
                 } + " Error] " + message;
             SwingUtilities.invokeLater(() -> {
@@ -1216,6 +1362,7 @@ public class ClampzIDE extends JFrame {
         StyleConstants.setForeground(attrs, switch (line.kind()) {
             case NORMAL -> theme.text();
             case ERROR -> theme.error();
+            case WARNING -> theme.literal();
             case MUTED -> theme.muted();
         });
         StyleConstants.setItalic(attrs, line.kind() == OutKind.MUTED);
@@ -1337,6 +1484,8 @@ public class ClampzIDE extends JFrame {
         editor.setTransferHandler(fileDropHandler(editor.getTransferHandler()));
         output.setTransferHandler(fileDropHandler(output.getTransferHandler()));
         tokenTable.setTransferHandler(fileDropHandler(tokenTable.getTransferHandler()));
+        symbolTable.setTransferHandler(fileDropHandler(symbolTable.getTransferHandler()));
+        changeTable.setTransferHandler(fileDropHandler(changeTable.getTransferHandler()));
     }
 
     private TransferHandler fileDropHandler(TransferHandler fallback) {
@@ -1452,8 +1601,13 @@ public class ClampzIDE extends JFrame {
         lastSourceName = null;
         astStatements = 0;
         astModel.setRoot(new DefaultMutableTreeNode(new AstLabel(null, "Program", "(not parsed yet)", 0)));
+        symbolModel.setRowCount(0);
+        changeModel.setRowCount(0);
+        lastSymbolText = null;
+        lastChangeText = null;
         updateTokenTab();
         updateAstTab();
+        updateSemanticTabs();
     }
 
     // Plain-text report of the last analysis: the token table, then the AST if parsing succeeded
@@ -1468,6 +1622,10 @@ public class ClampzIDE extends JFrame {
         } else {
             appendTree(out, lastAst, "", true, true);
             out.append(rule).append("Total statements: ").append(lastAst.getChildCount()).append("\n");
+        }
+        if (lastSymbolText != null) {
+            out.append("\nSYMBOL TABLE\n").append(lastSymbolText);
+            out.append("\nCHANGES IN SYMBOL TABLE VALUES\n").append(lastChangeText);
         }
         return out.toString();
     }

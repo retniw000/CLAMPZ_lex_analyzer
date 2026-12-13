@@ -1,0 +1,9 @@
+func void hello() { print("hi"); }
+class Box { int size = 1; }
+int main() {
+    print(scroe);
+    print(hello());
+    create(Box, b);
+    print(b);
+    print(b.size);
+}
